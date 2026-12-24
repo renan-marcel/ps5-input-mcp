@@ -89,7 +89,7 @@ int ps5_shim_tcp_listen(uint16_t port) {
         close(fd);
         return -err;
     }
-    if (listen(fd, 4) < 0) {
+    if (listen(fd, 16) < 0) {
         int err = errno;
         close(fd);
         return -err;

@@ -25,6 +25,7 @@ pub struct HttpRequestLine<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HttpRoute {
     WebUi,
+    Favicon,
     Status,
     McpEndpoint,
     CorsPreflight,
@@ -186,6 +187,7 @@ pub fn resolve_http_route(req: HttpRequestLine<'_>) -> Result<HttpRoute, HttpRou
 
     match (req.method, req.path) {
         (HttpMethod::Get | HttpMethod::Head, "/" | "/index.html") => Ok(HttpRoute::WebUi),
+        (HttpMethod::Get | HttpMethod::Head, "/favicon.ico") => Ok(HttpRoute::Favicon),
         (HttpMethod::Post | HttpMethod::Get | HttpMethod::Delete, "/mcp" | "/mcp/") => {
             Ok(HttpRoute::McpEndpoint)
         }

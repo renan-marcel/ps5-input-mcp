@@ -42,9 +42,9 @@ button.danger{background:#7f1d1d;border-color:#ef4444}
     </div>
     <div class="row">
       <input id="pin" type="password" inputmode="numeric" maxlength="6" placeholder="PIN 6 dig">
-      <button class="primary" onclick="api('connect')">Conectar</button>
-      <button onclick="api('release')">Neutro</button>
-      <button class="danger" onclick="api('disconnect')">Desconectar</button>
+      <button class="primary" onclick="api('connect','',true)">Conectar</button>
+      <button onclick="api('release','',true)">Neutro</button>
+      <button class="danger" onclick="api('disconnect','',true)">Desconectar</button>
     </div>
   </div>
 
@@ -109,13 +109,19 @@ const pinEl=document.getElementById('pin'),logEl=document.getElementById('log'),
 pinEl.value=sessionStorage.getItem('ps5_input_pin')||'';
 pinEl.addEventListener('input',()=>sessionStorage.setItem('ps5_input_pin',pinEl.value));
 
-async function api(ep,qs=''){
+async function api(ep,qs='',doRefresh=false){
   const p=pinEl.value.trim();
-  const r=await fetch('/api/'+ep+(qs?'?'+qs:''),{method:'POST',headers:p?{'X-PIN':p}:{}});
-  const j=await r.json().catch(()=>({ok:false,status:r.status}));
-  logEl.textContent=ep+': '+JSON.stringify(j);
-  refresh();
-  return j;
+  if(!p){logEl.textContent='Digite o PIN de 6 digitos antes de enviar comandos.';return {ok:false,error:'pin_required'};}
+  try{
+    const r=await fetch('/api/'+ep+(qs?'?'+qs:''),{method:'POST',headers:{'X-PIN':p}});
+    const j=await r.json().catch(()=>({ok:false,status:r.status}));
+    logEl.textContent=ep+' ('+r.status+'): '+JSON.stringify(j);
+    if(doRefresh) refresh();
+    return j;
+  }catch(e){
+    logEl.textContent='Erro de rede em '+ep+': '+e;
+    return {ok:false,error:String(e)};
+  }
 }
 async function refresh(){
   try{

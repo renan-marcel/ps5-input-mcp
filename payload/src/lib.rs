@@ -172,10 +172,10 @@ pub(crate) fn sleep_interruptible(ms: u32) {
 }
 
 pub(crate) fn send_http_response(cfd: c_int, status: &str, content_type: &str, body: &[u8], send_body: bool) {
-    let mut hdr = StackBuf::<448>::new();
+    let mut hdr = StackBuf::<512>::new();
     let _ = write!(
         hdr,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-PIN, Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-PIN, Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         body.len()
@@ -607,6 +607,10 @@ fn handle_http_request(
             );
             false
         }
+        HttpRoute::Favicon => {
+            send_http_response(cfd, "204 No Content", "image/x-icon", b"", false);
+            false
+        }
         HttpRoute::Status => {
             let mut body = StackBuf::<384>::new();
             let _ = write!(
@@ -694,6 +698,22 @@ fn handle_http_request(
             false
         }
         HttpRoute::Command(cmd) => {
+            if content_length > 0 && content_length <= 2048 {
+                let mut discard = [0u8; 2048];
+                let _ = unsafe {
+                    shim::ps5_shim_recv_exact(cfd, discard.as_mut_ptr(), content_length, 1000)
+                };
+            }
+            if pin_len == 0 {
+                send_http_response(
+                    cfd,
+                    "401 Unauthorized",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"pin_required\",\"hint\":\"Informe o PIN de 6 digitos no campo PIN ou header X-PIN\"}",
+                    true,
+                );
+                return false;
+            }
             match auth.verify(&pin_buf[..pin_len], now_ms()) {
                 AuthOutcome::Accepted => {}
                 AuthOutcome::Rejected { remaining_tries } => {
@@ -741,7 +761,12 @@ fn handle_client(
     let mut tcp_out = StackBuf::<384>::new();
     let mut json_out = StackBuf::<512>::new();
 
-    while let Some(n) = read_line(cfd, &mut line_buf, pad, None) {
+    while let Some(n) = read_line(
+        cfd,
+        &mut line_buf,
+        pad,
+        if first_line { Some(250) } else { Some(15_000) },
+    ) {
         tcp_out.clear();
         let line = match core::str::from_utf8(&line_buf[..n]) {
             Ok(s) => s,

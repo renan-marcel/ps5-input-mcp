@@ -52,10 +52,10 @@ fn send_http_parts(cfd: c_int, status: &str, content_type: &str, parts: &[&[u8]]
     for p in parts {
         total_len += p.len();
     }
-    let mut hdr = StackBuf::<448>::new();
+    let mut hdr = StackBuf::<512>::new();
     let _ = write!(
         hdr,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-PIN, Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-PIN, Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status, content_type, total_len
     );
     if !send_bytes(cfd, hdr.as_str().as_bytes()) {
