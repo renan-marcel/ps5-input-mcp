@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "ps5-inputd"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "ps5_inputd"
+crate-type = ["staticlib"]
+
+[dependencies]
+ps5-platform = { path = "sdk/ps5-platform" }
+ps5-sys = { path = "sdk/ps5-sys" }
+ps5-input-protocol = { path = "../crates/protocol", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

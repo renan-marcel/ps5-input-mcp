@@ -1,0 +1,9 @@
+/target
+/payload/target
+/payload/sdk
+/out
+/.cache
+*.elf
+*.o
+*.a
+Cargo.lock
