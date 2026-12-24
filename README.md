@@ -57,7 +57,11 @@ claude mcp add --transport http ps5-input http://IP_DO_PS5:9096/mcp \
   --header "Authorization: Bearer SEU_PIN"
 ```
 
-#### Codex (`~/.codex/config.toml`)
+#### Codex CLI
+```shell
+codex mcp add ps5-input --url http://IP_DO_PS5:9096/mcp --bearer-token-env-var PS5_INPUT_PIN
+```
+Ou direto em `~/.codex/config.toml`:
 ```toml
 [mcp_servers.ps5-input]
 url = "http://IP_DO_PS5:9096/mcp"
@@ -100,7 +104,7 @@ http_headers = { "Authorization" = "Bearer SEU_PIN" }
 Se você usar um cliente que só suporte `stdio` ou quiser gerenciar múltiplos consoles (`PS5_TARGETS`) e fazer deploy de `.elf` via `elfldr` (`ps5_input_deploy_payload`), também publicamos o pacote Python opcional `ps5_input_mcp-*.whl`:
 
 ```shell
-uv tool install https://github.com/renan-marcel/ps5-input-mcp/releases/download/v0.3.0/ps5_input_mcp-0.3.0-py3-none-any.whl
+uv tool install https://github.com/renan-marcel/ps5-input-mcp/releases/download/v0.3.1/ps5_input_mcp-0.3.1-py3-none-any.whl
 ps5-input-mcp --transport stdio
 ```
 

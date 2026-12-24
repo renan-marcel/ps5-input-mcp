@@ -14,6 +14,8 @@ import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from ps5_input_mcp import __version__
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -73,7 +75,7 @@ async def test_official_mcp_client_against_native_rust_ps5_endpoint() -> None:
                 async with ClientSession(read_stream, write_stream) as session:
                     init = await session.initialize()
                     assert init.server_info.name == "ps5-inputd"
-                    assert init.server_info.version == "0.3.0"
+                    assert init.server_info.version == __version__
 
                     listed = await session.list_tools()
                     names = {t.name for t in listed.tools}
