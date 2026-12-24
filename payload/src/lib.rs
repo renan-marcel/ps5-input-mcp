@@ -7,7 +7,6 @@
 //! on the same TCP port (`9096` by default).
 #![cfg_attr(not(test), no_std)]
 
-mod buf;
 mod hid;
 mod mcp_http;
 mod shim;
@@ -24,9 +23,23 @@ use ps5_input_protocol::http::{
 };
 use ps5_input_protocol::pad::{buttons, stick_milli_to_u8, STICK_CENTER};
 use ps5_input_protocol::{DEADMAN_TIMEOUT_MS, DEFAULT_PORT, PIN_LEN, VERSION};
+use ps5_mcp_core::buf::StackBuf;
+use ps5_mcp_core::http::{
+    send_auth_failure, send_cors_preflight, send_favicon_204, send_http_response,
+    send_pin_required, HttpWriter,
+};
 
-use crate::buf::StackBuf;
 use crate::hid::VirtualPad;
+
+struct FdWriter {
+    fd: c_int,
+}
+
+impl HttpWriter for FdWriter {
+    fn write_all(&mut self, data: &[u8]) -> bool {
+        unsafe { shim::ps5_shim_send_all(self.fd, data.as_ptr(), data.len()) == 0 }
+    }
+}
 
 const DATA_DIR: &CStr = c"/data/ps5-input-mcp";
 const PIN_PATH: &CStr = c"/data/ps5-input-mcp/pin.txt";
@@ -168,20 +181,6 @@ pub(crate) fn sleep_interruptible(ms: u32) {
         let step = remaining.min(50);
         let _ = ps5_platform::time::sleep(Duration::from_millis(step as u64));
         remaining -= step;
-    }
-}
-
-pub(crate) fn send_http_response(cfd: c_int, status: &str, content_type: &str, body: &[u8], send_body: bool) {
-    let mut hdr = StackBuf::<512>::new();
-    let _ = write!(
-        hdr,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-PIN, Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        status,
-        content_type,
-        body.len()
-    );
-    if send_bytes(cfd, hdr.as_str().as_bytes()) && send_body && !body.is_empty() {
-        let _ = send_bytes(cfd, body);
     }
 }
 
@@ -576,30 +575,32 @@ fn handle_http_request(
         }
     }
 
+    let mut writer = FdWriter { fd: cfd };
+
     let route = match resolve_http_route(req) {
         Ok(r) => r,
         Err(HttpRouteError::NotFound) => {
-            send_http_response(cfd, "404 Not Found", "application/json", b"{\"ok\":false,\"error\":\"not_found\"}", true);
+            send_http_response(&mut writer, "404 Not Found", "application/json", b"{\"ok\":false,\"error\":\"not_found\"}", true);
             return false;
         }
         Err(HttpRouteError::MethodNotAllowed) => {
-            send_http_response(cfd, "405 Method Not Allowed", "application/json", b"{\"ok\":false,\"error\":\"method_not_allowed\"}", true);
+            send_http_response(&mut writer, "405 Method Not Allowed", "application/json", b"{\"ok\":false,\"error\":\"method_not_allowed\"}", true);
             return false;
         }
         Err(HttpRouteError::InvalidArgs) => {
-            send_http_response(cfd, "400 Bad Request", "application/json", b"{\"ok\":false,\"error\":\"invalid_args\"}", true);
+            send_http_response(&mut writer, "400 Bad Request", "application/json", b"{\"ok\":false,\"error\":\"invalid_args\"}", true);
             return false;
         }
     };
 
     match route {
         HttpRoute::CorsPreflight => {
-            send_http_response(cfd, "204 No Content", "text/plain", b"", false);
+            send_cors_preflight(&mut writer);
             false
         }
         HttpRoute::WebUi => {
             send_http_response(
-                cfd,
+                &mut writer,
                 "200 OK",
                 "text/html; charset=utf-8",
                 WEB_UI_HTML.as_bytes(),
@@ -608,7 +609,7 @@ fn handle_http_request(
             false
         }
         HttpRoute::Favicon => {
-            send_http_response(cfd, "204 No Content", "image/x-icon", b"", false);
+            send_favicon_204(&mut writer);
             false
         }
         HttpRoute::Status => {
@@ -623,52 +624,29 @@ fn handle_http_request(
                 pad.handle(),
                 pad.insert_mode().as_str(),
             );
-            send_http_response(cfd, "200 OK", "application/json", body.as_str().as_bytes(), true);
+            send_http_response(&mut writer, "200 OK", "application/json", body.as_bytes(), true);
             false
         }
         HttpRoute::McpEndpoint => {
             if req.method == HttpMethod::Get || req.method == HttpMethod::Delete {
-                mcp_http::handle_mcp_endpoint(cfd, req.method, "", fw_str, pad);
+                mcp_http::handle_mcp_endpoint(&mut writer, req.method, "", fw_str, pad);
                 return false;
             }
-            // Missing auth header returns 401 without counting as a brute-force attempt.
             if pin_len == 0 {
-                send_http_response(
-                    cfd,
-                    "401 Unauthorized",
-                    "application/json",
-                    b"{\"ok\":false,\"error\":\"pin_required\",\"hint\":\"Send X-PIN or Authorization: Bearer <6-digit PIN>\"}",
-                    true,
-                );
+                send_pin_required(&mut writer);
                 return false;
             }
             match auth.verify(&pin_buf[..pin_len], now_ms()) {
                 AuthOutcome::Accepted => {}
-                AuthOutcome::Rejected { remaining_tries } => {
-                    let mut body = StackBuf::<160>::new();
-                    let _ = write!(
-                        body,
-                        "{{\"ok\":false,\"error\":\"auth_failed\",\"remaining_tries\":{}}}",
-                        remaining_tries
-                    );
-                    send_http_response(cfd, "401 Unauthorized", "application/json", body.as_str().as_bytes(), true);
-                    return false;
-                }
-                AuthOutcome::Locked { remaining_ms } => {
-                    let mut body = StackBuf::<160>::new();
-                    let _ = write!(
-                        body,
-                        "{{\"ok\":false,\"error\":\"locked\",\"remaining_ms\":{}}}",
-                        remaining_ms
-                    );
-                    send_http_response(cfd, "429 Too Many Requests", "application/json", body.as_str().as_bytes(), true);
+                other => {
+                    send_auth_failure(&mut writer, other);
                     return false;
                 }
             }
 
             if content_length > MAX_MCP_BODY {
                 send_http_response(
-                    cfd,
+                    &mut writer,
                     "413 Payload Too Large",
                     "application/json",
                     b"{\"ok\":false,\"error\":\"payload_too_large\"}",
@@ -684,7 +662,7 @@ fn handle_http_request(
                 };
                 if rc != 0 {
                     send_http_response(
-                        cfd,
+                        &mut writer,
                         "408 Request Timeout",
                         "application/json",
                         b"{\"ok\":false,\"error\":\"incomplete_body\"}",
@@ -694,7 +672,7 @@ fn handle_http_request(
                 }
             }
             let body_str = core::str::from_utf8(&body_buf[..content_length]).unwrap_or("");
-            mcp_http::handle_mcp_endpoint(cfd, req.method, body_str, fw_str, pad);
+            mcp_http::handle_mcp_endpoint(&mut writer, req.method, body_str, fw_str, pad);
             false
         }
         HttpRoute::Command(cmd) => {
@@ -705,35 +683,13 @@ fn handle_http_request(
                 };
             }
             if pin_len == 0 {
-                send_http_response(
-                    cfd,
-                    "401 Unauthorized",
-                    "application/json",
-                    b"{\"ok\":false,\"error\":\"pin_required\",\"hint\":\"Informe o PIN de 6 digitos no campo PIN ou header X-PIN\"}",
-                    true,
-                );
+                send_pin_required(&mut writer);
                 return false;
             }
             match auth.verify(&pin_buf[..pin_len], now_ms()) {
                 AuthOutcome::Accepted => {}
-                AuthOutcome::Rejected { remaining_tries } => {
-                    let mut body = StackBuf::<160>::new();
-                    let _ = write!(
-                        body,
-                        "{{\"ok\":false,\"error\":\"auth_failed\",\"remaining_tries\":{}}}",
-                        remaining_tries
-                    );
-                    send_http_response(cfd, "401 Unauthorized", "application/json", body.as_str().as_bytes(), true);
-                    return false;
-                }
-                AuthOutcome::Locked { remaining_ms } => {
-                    let mut body = StackBuf::<160>::new();
-                    let _ = write!(
-                        body,
-                        "{{\"ok\":false,\"error\":\"locked\",\"remaining_ms\":{}}}",
-                        remaining_ms
-                    );
-                    send_http_response(cfd, "429 Too Many Requests", "application/json", body.as_str().as_bytes(), true);
+                other => {
+                    send_auth_failure(&mut writer, other);
                     return false;
                 }
             }
@@ -742,7 +698,7 @@ fn handle_http_request(
             let mut json_out = StackBuf::<512>::new();
             let (ok, shutdown) = execute_pad_command(cmd, pad, &mut tcp_out, &mut json_out);
             let status = if ok { "200 OK" } else { "500 Internal Server Error" };
-            send_http_response(cfd, status, "application/json", json_out.as_str().as_bytes(), true);
+            send_http_response(&mut writer, status, "application/json", json_out.as_bytes(), true);
             shutdown
         }
     }

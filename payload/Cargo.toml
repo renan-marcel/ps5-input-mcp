@@ -2,7 +2,7 @@
 
 [package]
 name = "ps5-inputd"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 license = "GPL-3.0-only"
 publish = false
@@ -14,6 +14,7 @@ crate-type = ["staticlib"]
 [dependencies]
 ps5-platform = { path = "sdk/ps5-platform" }
 ps5-sys = { path = "sdk/ps5-sys" }
+ps5-mcp-core = { git = "https://github.com/renan-marcel/ps5-mcp-core.git", tag = "v0.1.0", default-features = false }
 ps5-input-protocol = { path = "../crates/protocol", default-features = false }
 
 [profile.release]

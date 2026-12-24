@@ -2,7 +2,7 @@
 
 **O próprio PS5 é o servidor MCP (Streamable HTTP)!**
 
-`ps5-inputd.elf` é um daemon `#![no_std]` em **Rust** construído sobre [`renan-marcel/PS5_PayloadSDK`](https://github.com/renan-marcel/PS5_PayloadSDK) que roda diretamente no PS5 desbloqueado e expõe na **porta `9096`**:
+`ps5-inputd.elf` é um daemon `#![no_std]` em **Rust** construído sobre [`renan-marcel/ps5-mcp-core`](https://github.com/renan-marcel/ps5-mcp-core) e [`renan-marcel/PS5_PayloadSDK`](https://github.com/renan-marcel/PS5_PayloadSDK) que roda diretamente no PS5 desbloqueado e expõe na **porta `9096`**:
 
 1. **Servidor MCP Streamable HTTP nativo (`http://IP_DO_PS5:9096/mcp`)** — conecte Claude Code, Codex, Antigravity, Cursor ou VS Code **diretamente no IP do PS5**, **sem instalar nada no PC**!
 2. **Controle DualSense Virtual no Navegador (`http://IP_DO_PS5:9096/`)** — interface web embutida no próprio `.elf` para controlar o console pelo PC ou celular.
@@ -104,7 +104,7 @@ http_headers = { "Authorization" = "Bearer SEU_PIN" }
 Se você usar um cliente que só suporte `stdio` ou quiser gerenciar múltiplos consoles (`PS5_TARGETS`) e fazer deploy de `.elf` via `elfldr` (`ps5_input_deploy_payload`), também publicamos o pacote Python opcional `ps5_input_mcp-*.whl`:
 
 ```shell
-uv tool install https://github.com/renan-marcel/ps5-input-mcp/releases/download/v0.3.1/ps5_input_mcp-0.3.1-py3-none-any.whl
+uv tool install https://github.com/renan-marcel/ps5-input-mcp/releases/download/v0.4.0/ps5_input_mcp-0.4.0-py3-none-any.whl
 ps5-input-mcp --transport stdio
 ```
 

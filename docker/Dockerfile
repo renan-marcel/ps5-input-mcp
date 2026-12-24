@@ -5,7 +5,7 @@ RUN rustup target add x86_64-unknown-freebsd && \
     rustup component add clippy && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-        ca-certificates clang-19 llvm-19 lld-19 make unzip wget \
+        ca-certificates git clang-19 llvm-19 lld-19 make unzip wget \
         python3 python3-venv python3-pip && \
     rm -rf /var/lib/apt/lists/*
 

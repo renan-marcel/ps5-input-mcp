@@ -1,4 +1,4 @@
-# Arquitetura — `ps5-input-mcp` (v0.3.1)
+# Arquitetura — `ps5-input-mcp` (v0.4.0 · powered by `ps5-mcp-core`)
 
 ## Visão Geral: O PS5 como Servidor MCP Streamable HTTP
 

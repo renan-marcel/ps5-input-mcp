@@ -8,7 +8,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/renan-marcel/ps5-input-mcp"

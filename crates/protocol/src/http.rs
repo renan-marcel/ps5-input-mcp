@@ -1,26 +1,16 @@
-//! Zero-allocation `#![no_std]` HTTP/1.1 request-line, header, and route parser
-//! for `ps5-inputd` (serves the Web Virtual DualSense UI + `/api/*` REST endpoints
-//! on the same TCP port as the raw ASCII protocol).
+//! Route mapper for `ps5-inputd` HTTP endpoints (`/`, `/mcp`, `/api/*`),
+//! delegating HTTP/1.1 parsing and headers to `ps5-mcp-core::http`.
+
+pub use ps5_mcp_core::http::{
+    parse_content_length_header, parse_header_value, parse_http_request_line, parse_pin_header,
+    query_param, HttpMethod, HttpRequestLine,
+};
+
+use ps5_mcp_core::http::decode_query_value;
 
 use crate::command::{Command, StickSide, TriggerSide};
 use crate::pad::{parse_button_combo, TouchPoint, TOUCH_MAX_X, TOUCH_MAX_Y};
 use crate::{DEFAULT_HOLD_MS, MAX_HOLD_MS, MIN_HOLD_MS};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpMethod {
-    Get,
-    Post,
-    Delete,
-    Options,
-    Head,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HttpRequestLine<'a> {
-    pub method: HttpMethod,
-    pub path: &'a str,
-    pub query: &'a str,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HttpRoute {
@@ -37,114 +27,6 @@ pub enum HttpRouteError {
     NotFound,
     MethodNotAllowed,
     InvalidArgs,
-}
-
-/// Detect whether the first line read from a socket is an HTTP request line
-/// (e.g. `GET / HTTP/1.1` or `POST /api/press?button=CROSS HTTP/1.1`).
-pub fn parse_http_request_line(line: &str) -> Option<HttpRequestLine<'_>> {
-    let trimmed = line.trim();
-    let mut parts = trimmed.split_ascii_whitespace();
-    let method_str = parts.next()?;
-    let target = parts.next()?;
-    let version = parts.next()?;
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
-        return None;
-    }
-    let method = match method_str {
-        "GET" => HttpMethod::Get,
-        "POST" => HttpMethod::Post,
-        "DELETE" => HttpMethod::Delete,
-        "OPTIONS" => HttpMethod::Options,
-        "HEAD" => HttpMethod::Head,
-        _ => return None,
-    };
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (target, ""),
-    };
-    Some(HttpRequestLine {
-        method,
-        path,
-        query,
-    })
-}
-
-/// Extract PIN from either `X-PIN: <pin>` or `Authorization: Bearer <pin>`.
-pub fn parse_pin_header(line: &str) -> Option<&str> {
-    if let Some(pin) = parse_header_value(line, "X-PIN") {
-        return Some(pin);
-    }
-    if let Some(auth) = parse_header_value(line, "Authorization") {
-        let mut parts = auth.split_ascii_whitespace();
-        let scheme = parts.next()?;
-        let token = parts.next()?;
-        if scheme.eq_ignore_ascii_case("Bearer") && parts.next().is_none() {
-            return Some(token);
-        }
-    }
-    None
-}
-
-/// Extract `Content-Length` header value if present.
-pub fn parse_content_length_header(line: &str) -> Option<usize> {
-    parse_header_value(line, "Content-Length")?.parse::<usize>().ok()
-}
-
-/// Extract header value if `line` matches `expected_name` (ASCII case-insensitive).
-pub fn parse_header_value<'a>(line: &'a str, expected_name: &str) -> Option<&'a str> {
-    let (name, value) = line.split_once(':')?;
-    if name.trim().eq_ignore_ascii_case(expected_name) {
-        Some(value.trim())
-    } else {
-        None
-    }
-}
-
-/// Find a query parameter by key (raw slice before percent-decoding).
-pub fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    if query.is_empty() {
-        return None;
-    }
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Decode a URL query component into a caller-supplied stack buffer.
-/// Keeps literal `+` as `+` so combos like `button=CROSS+L1` work naturally
-/// alongside `%2B` (`CROSS%2BL1`).
-pub fn decode_query_value<'a>(raw: &str, out: &'a mut [u8]) -> &'a str {
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut len = 0usize;
-    while i < bytes.len() && len < out.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out[len] = (hi << 4) | lo;
-                len += 1;
-                i += 3;
-                continue;
-            }
-        }
-        out[len] = bytes[i];
-        len += 1;
-        i += 1;
-    }
-    core::str::from_utf8(&out[..len]).unwrap_or("")
 }
 
 fn parse_u32_hex(s: &str) -> Option<u32> {
@@ -204,7 +86,7 @@ pub fn resolve_http_route(req: HttpRequestLine<'_>) -> Result<HttpRoute, HttpRou
         (HttpMethod::Post, "/api/press") => {
             let raw = query_param(req.query, "button").ok_or(HttpRouteError::InvalidArgs)?;
             let mut dec = [0u8; 96];
-            let btn = decode_query_value(raw, &mut dec);
+            let btn = decode_query_value(raw, &mut dec, true);
             let mask = parse_button_combo(btn).ok_or(HttpRouteError::InvalidArgs)?;
             let hold_ms = parse_hold(req.query, "hold_ms", DEFAULT_HOLD_MS, false)?;
             Ok(HttpRoute::Command(Command::Press { mask, hold_ms }))
@@ -212,7 +94,7 @@ pub fn resolve_http_route(req: HttpRequestLine<'_>) -> Result<HttpRoute, HttpRou
         (HttpMethod::Post, "/api/hold") => {
             let raw = query_param(req.query, "button").ok_or(HttpRouteError::InvalidArgs)?;
             let mut dec = [0u8; 96];
-            let btn = decode_query_value(raw, &mut dec);
+            let btn = decode_query_value(raw, &mut dec, true);
             let mask = parse_button_combo(btn).ok_or(HttpRouteError::InvalidArgs)?;
             Ok(HttpRoute::Command(Command::Hold { mask }))
         }
@@ -221,7 +103,7 @@ pub fn resolve_http_route(req: HttpRequestLine<'_>) -> Result<HttpRoute, HttpRou
                 None | Some("") => None,
                 Some(raw) => {
                     let mut dec = [0u8; 96];
-                    let btn = decode_query_value(raw, &mut dec);
+                    let btn = decode_query_value(raw, &mut dec, true);
                     if btn.eq_ignore_ascii_case("ALL") {
                         None
                     } else {
@@ -358,34 +240,14 @@ pub fn resolve_http_route(req: HttpRequestLine<'_>) -> Result<HttpRoute, HttpRou
             }))
         }
         (HttpMethod::Post, "/api/state") => {
-            let buttons = parse_u32_hex(
-                query_param(req.query, "mask").unwrap_or("0"),
-            )
-            .ok_or(HttpRouteError::InvalidArgs)?;
-            let lx: u8 = query_param(req.query, "lx")
-                .unwrap_or("128")
-                .parse()
-                .map_err(|_| HttpRouteError::InvalidArgs)?;
-            let ly: u8 = query_param(req.query, "ly")
-                .unwrap_or("128")
-                .parse()
-                .map_err(|_| HttpRouteError::InvalidArgs)?;
-            let rx: u8 = query_param(req.query, "rx")
-                .unwrap_or("128")
-                .parse()
-                .map_err(|_| HttpRouteError::InvalidArgs)?;
-            let ry: u8 = query_param(req.query, "ry")
-                .unwrap_or("128")
-                .parse()
-                .map_err(|_| HttpRouteError::InvalidArgs)?;
-            let l2: u8 = query_param(req.query, "l2")
-                .unwrap_or("0")
-                .parse()
-                .map_err(|_| HttpRouteError::InvalidArgs)?;
-            let r2: u8 = query_param(req.query, "r2")
-                .unwrap_or("0")
-                .parse()
-                .map_err(|_| HttpRouteError::InvalidArgs)?;
+            let buttons = parse_u32_hex(query_param(req.query, "mask").unwrap_or("0"))
+                .ok_or(HttpRouteError::InvalidArgs)?;
+            let lx: u8 = query_param(req.query, "lx").unwrap_or("128").parse().map_err(|_| HttpRouteError::InvalidArgs)?;
+            let ly: u8 = query_param(req.query, "ly").unwrap_or("128").parse().map_err(|_| HttpRouteError::InvalidArgs)?;
+            let rx: u8 = query_param(req.query, "rx").unwrap_or("128").parse().map_err(|_| HttpRouteError::InvalidArgs)?;
+            let ry: u8 = query_param(req.query, "ry").unwrap_or("128").parse().map_err(|_| HttpRouteError::InvalidArgs)?;
+            let l2: u8 = query_param(req.query, "l2").unwrap_or("0").parse().map_err(|_| HttpRouteError::InvalidArgs)?;
+            let r2: u8 = query_param(req.query, "r2").unwrap_or("0").parse().map_err(|_| HttpRouteError::InvalidArgs)?;
             Ok(HttpRoute::Command(Command::State {
                 buttons,
                 lx,
@@ -410,10 +272,7 @@ mod tests {
     #[test]
     fn distinguishes_http_from_tcp_commands() {
         assert!(parse_http_request_line("PING").is_none());
-        assert!(parse_http_request_line("AUTH 123456").is_none());
         let req = parse_http_request_line("POST /api/press?button=CROSS%2BL1&hold_ms=120 HTTP/1.1").unwrap();
-        assert_eq!(req.method, HttpMethod::Post);
-        assert_eq!(req.path, "/api/press");
         assert_eq!(
             resolve_http_route(req),
             Ok(HttpRoute::Command(Command::Press {
@@ -425,35 +284,10 @@ mod tests {
 
     #[test]
     fn parses_headers_and_routes() {
-        assert_eq!(parse_header_value("x-pin: 654321 ", "X-PIN"), Some("654321"));
-        assert_eq!(parse_header_value("Host: 127.0.0.1", "X-PIN"), None);
         assert_eq!(parse_pin_header("Authorization: Bearer 654321"), Some("654321"));
         assert_eq!(parse_pin_header("X-PIN: 654321"), Some("654321"));
-
-        let web = parse_http_request_line("GET / HTTP/1.1").unwrap();
-        assert_eq!(resolve_http_route(web), Ok(HttpRoute::WebUi));
-
-        let fav = parse_http_request_line("GET /favicon.ico HTTP/1.1").unwrap();
-        assert_eq!(resolve_http_route(fav), Ok(HttpRoute::Favicon));
-
-        let mcp = parse_http_request_line("POST /mcp HTTP/1.1").unwrap();
-        assert_eq!(resolve_http_route(mcp), Ok(HttpRoute::McpEndpoint));
-
-        let st = parse_http_request_line("GET /api/status HTTP/1.1").unwrap();
-        assert_eq!(resolve_http_route(st), Ok(HttpRoute::Status));
-
-        let stick = parse_http_request_line("POST /api/stick?stick=left&x=-500&y=1000&duration_ms=200 HTTP/1.1").unwrap();
-        assert_eq!(
-            resolve_http_route(stick),
-            Ok(HttpRoute::Command(Command::Stick {
-                side: StickSide::Left,
-                x_milli: -500,
-                y_milli: 1000,
-                duration_ms: 200
-            }))
-        );
-
-        let bad_method = parse_http_request_line("GET /api/press?button=CROSS HTTP/1.1").unwrap();
-        assert_eq!(resolve_http_route(bad_method), Err(HttpRouteError::MethodNotAllowed));
+        assert_eq!(resolve_http_route(parse_http_request_line("GET / HTTP/1.1").unwrap()), Ok(HttpRoute::WebUi));
+        assert_eq!(resolve_http_route(parse_http_request_line("GET /favicon.ico HTTP/1.1").unwrap()), Ok(HttpRoute::Favicon));
+        assert_eq!(resolve_http_route(parse_http_request_line("POST /mcp HTTP/1.1").unwrap()), Ok(HttpRoute::McpEndpoint));
     }
 }

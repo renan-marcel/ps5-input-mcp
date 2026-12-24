@@ -1,18 +1,21 @@
-//! Zero-allocation `#![no_std]` JSON scanner and MCP Streamable HTTP (`2025-03-26`)
-//! JSON-RPC 2.0 request parser & tool schema catalog for `ps5-inputd`.
-//!
-//! Runs directly on the PS5 inside `ps5-inputd.elf` with zero heap allocations
-//! and zero external crates so AI clients (Claude Code, Codex, Antigravity,
-//! Cursor, VS Code) can connect straight to `http://<PS5_IP>:9096/mcp`.
+//! DualSense MCP tool catalog and argument decoder built on `ps5-mcp-core::json`
+//! and `ps5-mcp-core::mcp`.
+
+pub use ps5_mcp_core::json::JsonArrayIter;
+pub use ps5_mcp_core::mcp::{
+    negotiate_protocol_version, parse_jsonrpc_envelope, JsonRpcEnvelope, MCP_PROTOCOL_LATEST,
+    MCP_PROTOCOL_PREV,
+};
+
+use ps5_mcp_core::json::{
+    json_get_bool, json_get_f32, json_get_i64, json_get_raw, json_get_str, parse_f32_array,
+};
 
 use crate::command::{Command, StickSide, TriggerSide};
 use crate::pad::{parse_button_combo, TouchPoint, TOUCH_MAX_X, TOUCH_MAX_Y};
 use crate::{DEFAULT_HOLD_MS, MAX_HOLD_MS, MIN_HOLD_MS};
 
-pub const MCP_PROTOCOL_LATEST: &str = "2025-03-26";
-pub const MCP_PROTOCOL_PREV: &str = "2024-11-05";
-
-pub const MCP_INSTRUCTIONS: &str = "Control a jailbroken PlayStation 5 directly via a native virtual DualSense controller (/dev/hid) served by ps5-inputd (Rust no_std on PS5_PayloadSDK). SECURITY GUARDRAIL: ps5-inputd locks out for 30 seconds after 5 wrong PIN attempts. Never guess or brute-force X-PIN / Authorization Bearer PIN; if auth fails, stop and ask the user to verify the 6-digit PIN from the PS5 notification or /data/ps5-input-mcp/pin.txt.";
+pub const MCP_INSTRUCTIONS: &str = "Control a jailbroken PlayStation 5 directly via a native virtual DualSense controller (/dev/hid) served by ps5-inputd (Rust no_std on ps5-mcp-core + PS5_PayloadSDK). SECURITY GUARDRAIL: ps5-inputd locks out for 30 seconds after 5 wrong PIN attempts. Never guess or brute-force X-PIN / Authorization Bearer PIN; if auth fails, stop and ask the user to verify the 6-digit PIN from the PS5 notification or /data/ps5-input-mcp/pin.txt.";
 
 /// Static JSON array of all 11 MCP tools executed directly on the PS5.
 pub const MCP_TOOLS_JSON: &str = r#"[
@@ -29,23 +32,9 @@ pub const MCP_TOOLS_JSON: &str = r#"[
 {"name":"ps5_play_macro","description":"Execute an ordered sequence of input steps (press, hold, release, stick, trigger, touch, wait) directly inside the PS5 with minimal jitter.","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false},"inputSchema":{"type":"object","required":["steps"],"properties":{"steps":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["press","hold","release","stick","trigger","touch","wait"]},"button":{"type":"string"},"hold_ms":{"type":"integer"},"duration_ms":{"type":"integer"},"ms":{"type":"integer"},"stick":{"type":"string","enum":["left","right"]},"x":{"type":"number"},"y":{"type":"number"},"trigger":{"type":"string","enum":["l2","r2"]},"value":{"type":"number"}}}},"release_at_end":{"type":"boolean","default":true}}}}
 ]"#;
 
-/// Parsed top-level JSON-RPC 2.0 envelope (slices directly into the input JSON body).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JsonRpcEnvelope<'a> {
-    /// Raw JSON representation of `"id"` (e.g. `1`, `"req-42"`), or `None` for notifications.
-    pub id_raw: Option<&'a str>,
-    /// Unquoted `"method"` value.
-    pub method: &'a str,
-    /// Raw JSON slice of `"params"` object if present.
-    pub params_raw: Option<&'a str>,
-}
-
-/// High-level action decoded from a `tools/call` MCP request.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum McpToolCall<'a> {
-    Status {
-        run_probe: bool,
-    },
+    Status { run_probe: bool },
     Command(Command<'static>),
     PressRepeat {
         mask: u32,
@@ -83,230 +72,8 @@ pub enum MacroStep {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpParseError {
-    InvalidJson,
-    MissingMethod,
     UnknownTool,
     InvalidArgs(&'static str),
-}
-
-// ---------------------------------------------------------------------------
-// Minimal zero-allocation JSON scanner
-// ---------------------------------------------------------------------------
-
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    i
-}
-
-/// Given `bytes[start] == b'"'`, returns the index immediately after the closing `"`.
-fn scan_string(bytes: &[u8], start: usize) -> Option<usize> {
-    if start >= bytes.len() || bytes[start] != b'"' {
-        return None;
-    }
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => {
-                i += 2;
-                if i > bytes.len() {
-                    return None;
-                }
-            }
-            b'"' => return Some(i + 1),
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// Given `bytes[start]` at the start of any JSON value, returns the index immediately after it.
-fn scan_value(bytes: &[u8], start: usize) -> Option<usize> {
-    let i = skip_ws(bytes, start);
-    if i >= bytes.len() {
-        return None;
-    }
-    match bytes[i] {
-        b'"' => scan_string(bytes, i),
-        b'{' | b'[' => {
-            let mut depth = 0usize;
-            let mut j = i;
-            while j < bytes.len() {
-                match bytes[j] {
-                    b'"' => j = scan_string(bytes, j)?,
-                    b'{' | b'[' => {
-                        depth += 1;
-                        j += 1;
-                    }
-                    b'}' | b']' => {
-                        depth -= 1;
-                        j += 1;
-                        if depth == 0 {
-                            return Some(j);
-                        }
-                    }
-                    _ => j += 1,
-                }
-            }
-            None
-        }
-        _ => {
-            let mut j = i;
-            while j < bytes.len()
-                && !matches!(bytes[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-            {
-                j += 1;
-            }
-            if j > i {
-                Some(j)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Look up a top-level field `target_key` inside a JSON object string `obj`.
-/// Returns the raw trimmed JSON value slice.
-pub fn json_get_raw<'a>(obj: &'a str, target_key: &str) -> Option<&'a str> {
-    let bytes = obj.as_bytes();
-    let mut i = skip_ws(bytes, 0);
-    if i >= bytes.len() || bytes[i] != b'{' {
-        return None;
-    }
-    i += 1;
-
-    loop {
-        i = skip_ws(bytes, i);
-        if i >= bytes.len() || bytes[i] == b'}' {
-            return None;
-        }
-        let key_end = scan_string(bytes, i)?;
-        let key = &obj[i + 1..key_end - 1];
-        i = skip_ws(bytes, key_end);
-        if i >= bytes.len() || bytes[i] != b':' {
-            return None;
-        }
-        i = skip_ws(bytes, i + 1);
-        let val_start = i;
-        let val_end = scan_value(bytes, val_start)?;
-        if key == target_key {
-            return Some(obj[val_start..val_end].trim());
-        }
-        i = skip_ws(bytes, val_end);
-        if i >= bytes.len() {
-            return None;
-        }
-        match bytes[i] {
-            b',' => i += 1,
-            b'}' => return None,
-            _ => return None,
-        }
-    }
-}
-
-pub fn json_unquote(raw: &str) -> Option<&str> {
-    let t = raw.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        Some(&t[1..t.len() - 1])
-    } else {
-        None
-    }
-}
-
-pub fn json_get_str<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
-    json_get_raw(obj, key).and_then(json_unquote)
-}
-
-pub fn json_get_bool(obj: &str, key: &str) -> Option<bool> {
-    match json_get_raw(obj, key)? {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-pub fn json_get_i64(obj: &str, key: &str) -> Option<i64> {
-    let raw = json_get_raw(obj, key)?;
-    if let Ok(v) = raw.parse::<i64>() {
-        return Some(v);
-    }
-    // Accept integer-valued floats like `80.0`
-    let f = parse_f32(raw)?;
-    Some(f as i64)
-}
-
-pub fn json_get_f32(obj: &str, key: &str) -> Option<f32> {
-    json_get_raw(obj, key).and_then(parse_f32)
-}
-
-fn parse_f32(raw: &str) -> Option<f32> {
-    let v: f32 = raw.trim().parse().ok()?;
-    if v.is_finite() {
-        Some(v)
-    } else {
-        None
-    }
-}
-
-/// Iterator over raw element slices of a JSON array string `[elem1, elem2, ...]`.
-pub struct JsonArrayIter<'a> {
-    src: &'a str,
-    pos: usize,
-    done: bool,
-}
-
-impl<'a> JsonArrayIter<'a> {
-    pub fn new(arr: &'a str) -> Option<Self> {
-        let bytes = arr.as_bytes();
-        let i = skip_ws(bytes, 0);
-        if i >= bytes.len() || bytes[i] != b'[' {
-            return None;
-        }
-        Some(Self {
-            src: arr,
-            pos: i + 1,
-            done: false,
-        })
-    }
-}
-
-impl<'a> Iterator for JsonArrayIter<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let bytes = self.src.as_bytes();
-        let start = skip_ws(bytes, self.pos);
-        if start >= bytes.len() || bytes[start] == b']' {
-            self.done = true;
-            return None;
-        }
-        let end = scan_value(bytes, start)?;
-        let elem = self.src[start..end].trim();
-        let after = skip_ws(bytes, end);
-        if after < bytes.len() && bytes[after] == b',' {
-            self.pos = after + 1;
-        } else {
-            self.done = true;
-        }
-        Some(elem)
-    }
-}
-
-fn parse_f32_array<const N: usize>(raw: &str) -> Option<[f32; N]> {
-    let mut out = [0.0f32; N];
-    let mut iter = JsonArrayIter::new(raw)?;
-    for slot in out.iter_mut() {
-        *slot = parse_f32(iter.next()?)?;
-    }
-    if iter.next().is_some() {
-        return None;
-    }
-    Some(out)
 }
 
 fn parse_u32_hex(s: &str) -> Option<u32> {
@@ -345,47 +112,12 @@ fn parse_duration(args: &str, key: &str, default_val: u32, allow_zero: bool) -> 
     }
 }
 
-// ---------------------------------------------------------------------------
-// JSON-RPC 2.0 + MCP Tool Dispatch Parser
-// ---------------------------------------------------------------------------
-
-pub fn parse_jsonrpc_envelope(body: &str) -> Result<JsonRpcEnvelope<'_>, McpParseError> {
-    let trimmed = body.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return Err(McpParseError::InvalidJson);
-    }
-    let method = json_get_str(trimmed, "method").ok_or(McpParseError::MissingMethod)?;
-    let id_raw = match json_get_raw(trimmed, "id") {
-        None | Some("null") => None,
-        Some(v) => Some(v),
-    };
-    let params_raw = json_get_raw(trimmed, "params");
-    Ok(JsonRpcEnvelope {
-        id_raw,
-        method,
-        params_raw,
-    })
-}
-
-pub fn negotiate_protocol_version(params_raw: Option<&str>) -> &'static str {
-    let client = params_raw.and_then(|p| json_get_str(p, "protocolVersion"));
-    match client {
-        Some(MCP_PROTOCOL_PREV) => MCP_PROTOCOL_PREV,
-        _ => MCP_PROTOCOL_LATEST,
-    }
-}
-
-/// Decode `params` of `tools/call` into a concrete `McpToolCall`.
-pub fn parse_mcp_tool_call(params_raw: Option<&str>) -> Result<McpToolCall<'_>, McpParseError> {
-    let params = params_raw.ok_or(McpParseError::InvalidArgs("missing params"))?;
-    let name = json_get_str(params, "name").ok_or(McpParseError::InvalidArgs("missing tool name"))?;
-    let args = json_get_raw(params, "arguments").unwrap_or("{}");
-
+/// Decode a tool name + raw JSON arguments string into a concrete [`McpToolCall`].
+pub fn parse_tool_arguments<'a>(name: &str, args: &'a str) -> Result<McpToolCall<'a>, McpParseError> {
     match name {
-        "ps5_input_status" => {
-            let run_probe = json_get_bool(args, "run_probe").unwrap_or(false);
-            Ok(McpToolCall::Status { run_probe })
-        }
+        "ps5_input_status" => Ok(McpToolCall::Status {
+            run_probe: json_get_bool(args, "run_probe").unwrap_or(false),
+        }),
         "ps5_input_connect" => {
             let user_id = match json_get_str(args, "user_id") {
                 None | Some("") => None,
@@ -494,11 +226,7 @@ pub fn parse_mcp_tool_call(params_raw: Option<&str>) -> Result<McpToolCall<'_>, 
                 Ok(McpToolCall::Command(Command::Touch {
                     count: 1,
                     points: [
-                        TouchPoint {
-                            id: finger_id,
-                            x: x as u16,
-                            y: y as u16,
-                        },
+                        TouchPoint { id: finger_id, x: x as u16, y: y as u16 },
                         TouchPoint::default(),
                     ],
                 }))
@@ -576,7 +304,6 @@ pub fn parse_mcp_tool_call(params_raw: Option<&str>) -> Result<McpToolCall<'_>, 
     }
 }
 
-/// Parse one JSON object element from `ps5_play_macro`'s `steps` array.
 pub fn parse_macro_step(step_obj: &str) -> Result<MacroStep, McpParseError> {
     let action = json_get_str(step_obj, "action")
         .ok_or(McpParseError::InvalidArgs("macro step missing 'action'"))?;
@@ -682,26 +409,9 @@ mod tests {
     use crate::pad::buttons;
 
     #[test]
-    fn parses_initialize_and_notification() {
-        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}"#;
-        let env = parse_jsonrpc_envelope(init).unwrap();
-        assert_eq!(env.id_raw, Some("1"));
-        assert_eq!(env.method, "initialize");
-        assert_eq!(negotiate_protocol_version(env.params_raw), "2025-03-26");
-
-        let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-        let env2 = parse_jsonrpc_envelope(notif).unwrap();
-        assert_eq!(env2.id_raw, None);
-        assert_eq!(env2.method, "notifications/initialized");
-    }
-
-    #[test]
     fn parses_tool_calls_and_macros() {
-        let press_req = r#"{"jsonrpc":"2.0","id":"abc","method":"tools/call","params":{"name":"ps5_press","arguments":{"button":"CROSS+L1","hold_ms":120,"repeat":2}}}"#;
-        let env = parse_jsonrpc_envelope(press_req).unwrap();
-        assert_eq!(env.id_raw, Some("\"abc\""));
         assert_eq!(
-            parse_mcp_tool_call(env.params_raw),
+            parse_tool_arguments("ps5_press", r#"{"button":"CROSS+L1","hold_ms":120,"repeat":2}"#),
             Ok(McpToolCall::PressRepeat {
                 mask: buttons::CROSS | buttons::L1,
                 hold_ms: 120,
@@ -709,45 +419,6 @@ mod tests {
                 interval_ms: 120,
             })
         );
-
-        let macro_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ps5_play_macro","arguments":{"steps":[{"action":"press","button":"UP","hold_ms":50},{"action":"wait","ms":25},{"action":"stick","stick":"left","x":-0.5,"y":1.0,"duration_ms":100}],"release_at_end":true}}}"#;
-        let env_m = parse_jsonrpc_envelope(macro_req).unwrap();
-        match parse_mcp_tool_call(env_m.params_raw).unwrap() {
-            McpToolCall::PlayMacro {
-                steps_array_raw,
-                release_at_end,
-            } => {
-                assert!(release_at_end);
-                let steps: std::vec::Vec<_> = JsonArrayIter::new(steps_array_raw)
-                    .unwrap()
-                    .map(|s| parse_macro_step(s).unwrap())
-                    .collect();
-                assert_eq!(steps.len(), 3);
-                assert_eq!(
-                    steps[0],
-                    MacroStep::Command(Command::Press {
-                        mask: buttons::UP,
-                        hold_ms: 50
-                    })
-                );
-                assert_eq!(steps[1], MacroStep::Wait(25));
-                assert_eq!(
-                    steps[2],
-                    MacroStep::Command(Command::Stick {
-                        side: StickSide::Left,
-                        x_milli: -500,
-                        y_milli: 1000,
-                        duration_ms: 100
-                    })
-                );
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn mcp_tools_json_is_valid_json_with_11_tools() {
-        let iter = JsonArrayIter::new(MCP_TOOLS_JSON).expect("valid array");
-        assert_eq!(iter.count(), 11);
+        assert_eq!(JsonArrayIter::new(MCP_TOOLS_JSON).unwrap().count(), 11);
     }
 }

@@ -1,8 +1,10 @@
-//! Shared `#![no_std]` protocol, DualSense HID state block builder, PIN auth guard,
-//! ASCII command parser, and HTTP request/route parser used by `ps5-inputd` (PS5 payload).
+//! Shared `#![no_std]` protocol, DualSense HID state block builder, ASCII command
+//! parser, and HTTP/MCP routing built on `renan-marcel/ps5-mcp-core`.
 #![cfg_attr(not(feature = "std"), no_std)]
 
-pub mod auth;
+pub use ps5_mcp_core::auth;
+pub use ps5_mcp_core::{PIN_LEN, PIN_LOCKOUT_MS, PIN_MAX_TRIES};
+
 pub mod command;
 pub mod http;
 pub mod mcp_json;
@@ -11,10 +13,6 @@ pub mod pad;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PORT: u16 = 9096;
 pub const DEFAULT_ELFLDR_PORT: u16 = 9021;
-
-pub const PIN_LEN: usize = 6;
-pub const PIN_MAX_TRIES: u32 = 5;
-pub const PIN_LOCKOUT_MS: u64 = 30_000;
 
 /// Maximum duration for a single blocking `PRESS`, `STICK`, or `TRIGGER` hold (ms).
 pub const MAX_HOLD_MS: u32 = 10_000;
