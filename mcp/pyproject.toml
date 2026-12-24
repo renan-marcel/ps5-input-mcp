@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ps5-input-mcp"
-version = "0.2.0"   # igual a Cargo.toml e payload/Cargo.toml; o GitHub confere
+version = "0.3.0"   # igual a Cargo.toml e payload/Cargo.toml; o GitHub confere
 description = "Servidor MCP (Streamable HTTP + stdio) para controlar um DualSense virtual no PS5 via ps5-inputd (Rust / PS5_PayloadSDK)"
 readme = "README.md"
 license = "GPL-3.0-only"

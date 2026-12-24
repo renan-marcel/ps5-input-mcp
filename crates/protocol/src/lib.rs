@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod command;
 pub mod http;
+pub mod mcp_json;
 pub mod pad;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

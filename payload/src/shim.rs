@@ -12,6 +12,7 @@ extern "C" {
     pub fn ps5_shim_poll_read(fd: c_int, timeout_ms: c_int) -> c_int;
     pub fn ps5_shim_accept(listen_fd: c_int) -> c_int;
     pub fn ps5_shim_send_all(fd: c_int, buf: *const u8, len: usize) -> c_int;
+    pub fn ps5_shim_recv_exact(fd: c_int, buf: *mut u8, len: usize, timeout_ms: c_int) -> c_int;
     pub fn ps5_shim_recv_byte(fd: c_int, out: *mut u8, timeout_ms: c_int) -> c_int;
     pub fn ps5_shim_default_user_id() -> u32;
     pub fn ps5_shim_fw_string(out_buf: *mut c_char, out_cap: usize) -> usize;

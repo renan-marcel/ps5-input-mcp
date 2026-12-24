@@ -9,6 +9,7 @@
 
 mod buf;
 mod hid;
+mod mcp_http;
 mod shim;
 
 use core::ffi::{c_char, c_int, CStr};
@@ -18,8 +19,8 @@ use core::time::Duration;
 use ps5_input_protocol::auth::{is_valid_pin_bytes, AuthGuard, AuthOutcome};
 use ps5_input_protocol::command::{parse_command, Command, ParseError, StickSide, TriggerSide};
 use ps5_input_protocol::http::{
-    parse_header_value, parse_http_request_line, resolve_http_route, HttpMethod, HttpRequestLine,
-    HttpRoute, HttpRouteError,
+    parse_content_length_header, parse_http_request_line, parse_pin_header, resolve_http_route,
+    HttpMethod, HttpRequestLine, HttpRoute, HttpRouteError,
 };
 use ps5_input_protocol::pad::{buttons, stick_milli_to_u8, STICK_CENTER};
 use ps5_input_protocol::{DEADMAN_TIMEOUT_MS, DEFAULT_PORT, PIN_LEN, VERSION};
@@ -104,7 +105,7 @@ fn parse_args(argc: c_int, argv: *const *const c_char) -> (u16, bool) {
     (port, quiet)
 }
 
-fn send_bytes(cfd: c_int, data: &[u8]) -> bool {
+pub(crate) fn send_bytes(cfd: c_int, data: &[u8]) -> bool {
     unsafe { shim::ps5_shim_send_all(cfd, data.as_ptr(), data.len()) == 0 }
 }
 
@@ -158,7 +159,7 @@ fn enforce_deadman(pad: &mut VirtualPad) {
     }
 }
 
-fn sleep_interruptible(ms: u32) {
+pub(crate) fn sleep_interruptible(ms: u32) {
     let mut remaining = ms;
     while remaining > 0 {
         if unsafe { shim::ps5_shim_stop_requested() != 0 } {
@@ -170,11 +171,11 @@ fn sleep_interruptible(ms: u32) {
     }
 }
 
-fn send_http_response(cfd: c_int, status: &str, content_type: &str, body: &[u8], send_body: bool) {
-    let mut hdr = StackBuf::<384>::new();
+pub(crate) fn send_http_response(cfd: c_int, status: &str, content_type: &str, body: &[u8], send_body: bool) {
+    let mut hdr = StackBuf::<448>::new();
     let _ = write!(
         hdr,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-PIN, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-PIN, Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         body.len()
@@ -187,7 +188,7 @@ fn send_http_response(cfd: c_int, status: &str, content_type: &str, body: &[u8],
 /// Shared execution of an authenticated pad command.
 /// Writes a human-readable TCP line into `tcp_out` and a JSON payload into `json_out`.
 /// Returns `(http_status_ok, shutdown_requested)`.
-fn execute_pad_command(
+pub(crate) fn execute_pad_command(
     cmd: Command<'_>,
     pad: &mut VirtualPad,
     tcp_out: &mut StackBuf<384>,
@@ -540,6 +541,8 @@ fn execute_pad_command(
     }
 }
 
+const MAX_MCP_BODY: usize = 8192;
+
 /// Handle one HTTP/1.1 request over `cfd`. Returns `true` if `SHUTDOWN` was requested.
 fn handle_http_request(
     cfd: c_int,
@@ -550,10 +553,11 @@ fn handle_http_request(
 ) -> bool {
     let mut pin_buf = [0u8; 32];
     let mut pin_len = 0usize;
+    let mut content_length = 0usize;
     let mut hdr_line = [0u8; 512];
 
-    // Drain HTTP headers until empty line; capture `X-PIN`.
-    for _ in 0..48 {
+    // Drain HTTP headers until empty line; capture `X-PIN` / `Authorization: Bearer` and `Content-Length`.
+    for _ in 0..64 {
         let Some(n) = read_line(cfd, &mut hdr_line, pad, Some(2000)) else {
             break;
         };
@@ -561,11 +565,13 @@ fn handle_http_request(
             break;
         }
         if let Ok(line) = core::str::from_utf8(&hdr_line[..n]) {
-            if let Some(val) = parse_header_value(line, "X-PIN") {
+            if let Some(val) = parse_pin_header(line) {
                 let bytes = val.as_bytes();
                 let copy = bytes.len().min(pin_buf.len());
                 pin_buf[..copy].copy_from_slice(&bytes[..copy]);
                 pin_len = copy;
+            } else if let Some(cl) = parse_content_length_header(line) {
+                content_length = cl;
             }
         }
     }
@@ -605,7 +611,7 @@ fn handle_http_request(
             let mut body = StackBuf::<384>::new();
             let _ = write!(
                 body,
-                "{{\"ok\":true,\"version\":\"{}\",\"firmware\":\"{}\",\"connected\":{},\"user_id\":\"{:08x}\",\"handle\":\"{:08x}\",\"insert_mode\":\"{}\"}}",
+                "{{\"ok\":true,\"version\":\"{}\",\"firmware\":\"{}\",\"connected\":{},\"user_id\":\"{:08x}\",\"handle\":\"{:08x}\",\"insert_mode\":\"{}\",\"mcp_endpoint\":\"/mcp\"}}",
                 VERSION,
                 fw_str,
                 pad.is_connected(),
@@ -614,6 +620,77 @@ fn handle_http_request(
                 pad.insert_mode().as_str(),
             );
             send_http_response(cfd, "200 OK", "application/json", body.as_str().as_bytes(), true);
+            false
+        }
+        HttpRoute::McpEndpoint => {
+            if req.method == HttpMethod::Get || req.method == HttpMethod::Delete {
+                mcp_http::handle_mcp_endpoint(cfd, req.method, "", fw_str, pad);
+                return false;
+            }
+            // Missing auth header returns 401 without counting as a brute-force attempt.
+            if pin_len == 0 {
+                send_http_response(
+                    cfd,
+                    "401 Unauthorized",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"pin_required\",\"hint\":\"Send X-PIN or Authorization: Bearer <6-digit PIN>\"}",
+                    true,
+                );
+                return false;
+            }
+            match auth.verify(&pin_buf[..pin_len], now_ms()) {
+                AuthOutcome::Accepted => {}
+                AuthOutcome::Rejected { remaining_tries } => {
+                    let mut body = StackBuf::<160>::new();
+                    let _ = write!(
+                        body,
+                        "{{\"ok\":false,\"error\":\"auth_failed\",\"remaining_tries\":{}}}",
+                        remaining_tries
+                    );
+                    send_http_response(cfd, "401 Unauthorized", "application/json", body.as_str().as_bytes(), true);
+                    return false;
+                }
+                AuthOutcome::Locked { remaining_ms } => {
+                    let mut body = StackBuf::<160>::new();
+                    let _ = write!(
+                        body,
+                        "{{\"ok\":false,\"error\":\"locked\",\"remaining_ms\":{}}}",
+                        remaining_ms
+                    );
+                    send_http_response(cfd, "429 Too Many Requests", "application/json", body.as_str().as_bytes(), true);
+                    return false;
+                }
+            }
+
+            if content_length > MAX_MCP_BODY {
+                send_http_response(
+                    cfd,
+                    "413 Payload Too Large",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"payload_too_large\"}",
+                    true,
+                );
+                return false;
+            }
+
+            let mut body_buf = [0u8; MAX_MCP_BODY];
+            if content_length > 0 {
+                let rc = unsafe {
+                    shim::ps5_shim_recv_exact(cfd, body_buf.as_mut_ptr(), content_length, 3000)
+                };
+                if rc != 0 {
+                    send_http_response(
+                        cfd,
+                        "408 Request Timeout",
+                        "application/json",
+                        b"{\"ok\":false,\"error\":\"incomplete_body\"}",
+                        true,
+                    );
+                    return false;
+                }
+            }
+            let body_str = core::str::from_utf8(&body_buf[..content_length]).unwrap_or("");
+            mcp_http::handle_mcp_endpoint(cfd, req.method, body_str, fw_str, pad);
             false
         }
         HttpRoute::Command(cmd) => {
@@ -789,7 +866,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char, _envp: *const *c
         let mut toast = StackBuf::<192>::new();
         let _ = write!(
             toast,
-            "ps5-inputd v{}\nHTTP/TCP :{} | PIN: {}",
+            "ps5-inputd v{}\nMCP: :{} /mcp | PIN: {}",
             VERSION, port, pin_str
         );
         let _ = ps5_platform::notify(toast.as_str());

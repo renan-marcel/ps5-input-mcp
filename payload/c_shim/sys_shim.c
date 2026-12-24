@@ -138,6 +138,35 @@ int ps5_shim_send_all(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
+/* Read exact `len` bytes with per-chunk poll timeout. Returns 0 on success, <0 on error/EOF/timeout. */
+int ps5_shim_recv_exact(int fd, uint8_t *buf, size_t len, int timeout_ms) {
+    size_t got = 0;
+    while (got < len) {
+        int prc = ps5_shim_poll_read(fd, timeout_ms);
+        if (prc == 0) {
+            return -ETIMEDOUT;
+        }
+        if (prc < 0) {
+            if (prc == -EINTR) {
+                continue;
+            }
+            return prc;
+        }
+        ssize_t n = recv(fd, buf + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            return -ECONNRESET;
+        }
+        got += (size_t)n;
+    }
+    return 0;
+}
+
 /* Read one byte with poll timeout. Returns 1 on byte, 0 on EOF/timeout, <0 on error. */
 int ps5_shim_recv_byte(int fd, uint8_t *out, int timeout_ms) {
     int prc = ps5_shim_poll_read(fd, timeout_ms);

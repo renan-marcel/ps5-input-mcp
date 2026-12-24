@@ -10,6 +10,7 @@ use crate::{DEFAULT_HOLD_MS, MAX_HOLD_MS, MIN_HOLD_MS};
 pub enum HttpMethod {
     Get,
     Post,
+    Delete,
     Options,
     Head,
 }
@@ -25,6 +26,7 @@ pub struct HttpRequestLine<'a> {
 pub enum HttpRoute {
     WebUi,
     Status,
+    McpEndpoint,
     CorsPreflight,
     Command(Command<'static>),
 }
@@ -50,6 +52,7 @@ pub fn parse_http_request_line(line: &str) -> Option<HttpRequestLine<'_>> {
     let method = match method_str {
         "GET" => HttpMethod::Get,
         "POST" => HttpMethod::Post,
+        "DELETE" => HttpMethod::Delete,
         "OPTIONS" => HttpMethod::Options,
         "HEAD" => HttpMethod::Head,
         _ => return None,
@@ -63,6 +66,27 @@ pub fn parse_http_request_line(line: &str) -> Option<HttpRequestLine<'_>> {
         path,
         query,
     })
+}
+
+/// Extract PIN from either `X-PIN: <pin>` or `Authorization: Bearer <pin>`.
+pub fn parse_pin_header(line: &str) -> Option<&str> {
+    if let Some(pin) = parse_header_value(line, "X-PIN") {
+        return Some(pin);
+    }
+    if let Some(auth) = parse_header_value(line, "Authorization") {
+        let mut parts = auth.split_ascii_whitespace();
+        let scheme = parts.next()?;
+        let token = parts.next()?;
+        if scheme.eq_ignore_ascii_case("Bearer") && parts.next().is_none() {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// Extract `Content-Length` header value if present.
+pub fn parse_content_length_header(line: &str) -> Option<usize> {
+    parse_header_value(line, "Content-Length")?.parse::<usize>().ok()
 }
 
 /// Extract header value if `line` matches `expected_name` (ASCII case-insensitive).
@@ -162,6 +186,9 @@ pub fn resolve_http_route(req: HttpRequestLine<'_>) -> Result<HttpRoute, HttpRou
 
     match (req.method, req.path) {
         (HttpMethod::Get | HttpMethod::Head, "/" | "/index.html") => Ok(HttpRoute::WebUi),
+        (HttpMethod::Post | HttpMethod::Get | HttpMethod::Delete, "/mcp" | "/mcp/") => {
+            Ok(HttpRoute::McpEndpoint)
+        }
         (HttpMethod::Get, "/api/status") => Ok(HttpRoute::Status),
         (HttpMethod::Get, "/api/probe") => Ok(HttpRoute::Command(Command::Probe)),
         (HttpMethod::Post, "/api/connect") => {
