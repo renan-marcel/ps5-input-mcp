@@ -427,9 +427,17 @@ mod tests {
     fn parses_headers_and_routes() {
         assert_eq!(parse_header_value("x-pin: 654321 ", "X-PIN"), Some("654321"));
         assert_eq!(parse_header_value("Host: 127.0.0.1", "X-PIN"), None);
+        assert_eq!(parse_pin_header("Authorization: Bearer 654321"), Some("654321"));
+        assert_eq!(parse_pin_header("X-PIN: 654321"), Some("654321"));
 
         let web = parse_http_request_line("GET / HTTP/1.1").unwrap();
         assert_eq!(resolve_http_route(web), Ok(HttpRoute::WebUi));
+
+        let fav = parse_http_request_line("GET /favicon.ico HTTP/1.1").unwrap();
+        assert_eq!(resolve_http_route(fav), Ok(HttpRoute::Favicon));
+
+        let mcp = parse_http_request_line("POST /mcp HTTP/1.1").unwrap();
+        assert_eq!(resolve_http_route(mcp), Ok(HttpRoute::McpEndpoint));
 
         let st = parse_http_request_line("GET /api/status HTTP/1.1").unwrap();
         assert_eq!(resolve_http_route(st), Ok(HttpRoute::Status));
