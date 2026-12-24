@@ -1,6 +1,10 @@
 //! `ps5-inputd` — Resident `#![no_std]` Rust PS5 virtual DualSense daemon.
 //!
 //! Built on `renan-marcel/PS5_PayloadSDK` (`ps5-platform` + `ps5-sys`).
+//! Serves BOTH:
+//! - HTTP/1.1 REST API (`/api/*` with `X-PIN`) + embedded Web DualSense UI (`GET /`)
+//! - Ultra-low-latency raw TCP ASCII protocol (`PING`, `AUTH`, `PRESS`, ...)
+//! on the same TCP port (`9096` by default).
 #![cfg_attr(not(test), no_std)]
 
 mod buf;
@@ -13,6 +17,10 @@ use core::time::Duration;
 
 use ps5_input_protocol::auth::{is_valid_pin_bytes, AuthGuard, AuthOutcome};
 use ps5_input_protocol::command::{parse_command, Command, ParseError, StickSide, TriggerSide};
+use ps5_input_protocol::http::{
+    parse_header_value, parse_http_request_line, resolve_http_route, HttpMethod, HttpRequestLine,
+    HttpRoute, HttpRouteError,
+};
 use ps5_input_protocol::pad::{buttons, stick_milli_to_u8, STICK_CENTER};
 use ps5_input_protocol::{DEADMAN_TIMEOUT_MS, DEFAULT_PORT, PIN_LEN, VERSION};
 
@@ -22,6 +30,7 @@ use crate::hid::VirtualPad;
 const DATA_DIR: &CStr = c"/data/ps5-input-mcp";
 const PIN_PATH: &CStr = c"/data/ps5-input-mcp/pin.txt";
 const QUIET_PATH: &CStr = c"/data/ps5-input-mcp/quiet";
+const WEB_UI_HTML: &str = include_str!("web_ui.html");
 
 fn now_ms() -> u64 {
     ps5_platform::time::monotonic()
@@ -95,12 +104,17 @@ fn parse_args(argc: c_int, argv: *const *const c_char) -> (u16, bool) {
     (port, quiet)
 }
 
-fn send_line(cfd: c_int, msg: &str) -> bool {
-    unsafe { shim::ps5_shim_send_all(cfd, msg.as_bytes().as_ptr(), msg.len()) == 0 }
+fn send_bytes(cfd: c_int, data: &[u8]) -> bool {
+    unsafe { shim::ps5_shim_send_all(cfd, data.as_ptr(), data.len()) == 0 }
 }
 
-fn read_line(cfd: c_int, out: &mut [u8], pad: &mut VirtualPad) -> Option<usize> {
+fn send_line(cfd: c_int, msg: &str) -> bool {
+    send_bytes(cfd, msg.as_bytes())
+}
+
+fn read_line(cfd: c_int, out: &mut [u8], pad: &mut VirtualPad, idle_timeout_ms: Option<u32>) -> Option<usize> {
     let mut len = 0usize;
+    let mut waited_ms = 0u32;
     loop {
         if unsafe { shim::ps5_shim_stop_requested() != 0 } {
             return None;
@@ -108,14 +122,20 @@ fn read_line(cfd: c_int, out: &mut [u8], pad: &mut VirtualPad) -> Option<usize> 
         enforce_deadman(pad);
 
         let mut byte = 0u8;
-        let rc = unsafe { shim::ps5_shim_recv_byte(cfd, &mut byte, 500) };
+        let rc = unsafe { shim::ps5_shim_recv_byte(cfd, &mut byte, 250) };
         if rc == 0 {
-            // Poll timeout: keep connection open while checking signals & deadman.
+            if let Some(limit) = idle_timeout_ms {
+                waited_ms = waited_ms.saturating_add(250);
+                if waited_ms >= limit {
+                    return None;
+                }
+            }
             continue;
         }
         if rc < 0 {
             return None;
         }
+        waited_ms = 0;
         if byte == b'\n' {
             return Some(len);
         }
@@ -150,6 +170,487 @@ fn sleep_interruptible(ms: u32) {
     }
 }
 
+fn send_http_response(cfd: c_int, status: &str, content_type: &str, body: &[u8], send_body: bool) {
+    let mut hdr = StackBuf::<384>::new();
+    let _ = write!(
+        hdr,
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-PIN, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        status,
+        content_type,
+        body.len()
+    );
+    if send_bytes(cfd, hdr.as_str().as_bytes()) && send_body && !body.is_empty() {
+        let _ = send_bytes(cfd, body);
+    }
+}
+
+/// Shared execution of an authenticated pad command.
+/// Writes a human-readable TCP line into `tcp_out` and a JSON payload into `json_out`.
+/// Returns `(http_status_ok, shutdown_requested)`.
+fn execute_pad_command(
+    cmd: Command<'_>,
+    pad: &mut VirtualPad,
+    tcp_out: &mut StackBuf<384>,
+    json_out: &mut StackBuf<512>,
+) -> (bool, bool) {
+    tcp_out.clear();
+    json_out.clear();
+
+    match cmd {
+        Command::Probe => {
+            let (hid_ok, def_uid) = pad.probe();
+            let _ = writeln!(
+                tcp_out,
+                "OK hid_open={} default_user={:08x} connected={} insert_mode={} handle={:08x}",
+                u8::from(hid_ok),
+                def_uid,
+                u8::from(pad.is_connected()),
+                pad.insert_mode().as_str(),
+                pad.handle(),
+            );
+            let _ = write!(
+                json_out,
+                "{{\"ok\":true,\"hid_open\":{},\"default_user\":\"{:08x}\",\"connected\":{},\"insert_mode\":\"{}\",\"handle\":\"{:08x}\"}}",
+                hid_ok,
+                def_uid,
+                pad.is_connected(),
+                pad.insert_mode().as_str(),
+                pad.handle(),
+            );
+            (true, false)
+        }
+        Command::Connect { user_id } => match pad.connect(user_id) {
+            Ok(()) => {
+                let _ = writeln!(
+                    tcp_out,
+                    "OK CONNECTED user_id={:08x} handle={:08x} mode={}",
+                    pad.user_id(),
+                    pad.handle(),
+                    pad.insert_mode().as_str(),
+                );
+                let _ = write!(
+                    json_out,
+                    "{{\"ok\":true,\"connected\":true,\"user_id\":\"{:08x}\",\"handle\":\"{:08x}\",\"insert_mode\":\"{}\"}}",
+                    pad.user_id(),
+                    pad.handle(),
+                    pad.insert_mode().as_str(),
+                );
+                (true, false)
+            }
+            Err(rc) => {
+                let _ = writeln!(tcp_out, "ERR HID_CONNECT {}", rc);
+                let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_connect\",\"code\":{}}}", rc);
+                (false, false)
+            }
+        },
+        Command::Disconnect => {
+            pad.disconnect();
+            let _ = writeln!(tcp_out, "OK DISCONNECTED");
+            let _ = write!(json_out, "{{\"ok\":true,\"connected\":false}}");
+            (true, false)
+        }
+        Command::Press { mask, hold_ms } => {
+            if !pad.is_connected() {
+                if let Err(rc) = pad.connect(None) {
+                    let _ = writeln!(tcp_out, "ERR HID_CONNECT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_connect\",\"code\":{}}}", rc);
+                    return (false, false);
+                }
+            }
+            let prev = pad.state().buttons;
+            pad.state_mut().buttons = prev | mask;
+            if let Err(rc) = pad.flush_state(now_ms()) {
+                let _ = writeln!(tcp_out, "ERR HID_INSERT {}", rc);
+                let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_insert\",\"code\":{}}}", rc);
+                (false, false)
+            } else {
+                sleep_interruptible(hold_ms);
+                pad.state_mut().buttons = prev;
+                let _ = pad.flush_state(now_ms());
+                let _ = writeln!(tcp_out, "OK PRESSED mask={:08x} hold_ms={}", mask, hold_ms);
+                let _ = write!(
+                    json_out,
+                    "{{\"ok\":true,\"action\":\"press\",\"mask\":\"{:08x}\",\"hold_ms\":{}}}",
+                    mask, hold_ms
+                );
+                (true, false)
+            }
+        }
+        Command::Hold { mask } => {
+            if !pad.is_connected() {
+                if let Err(rc) = pad.connect(None) {
+                    let _ = writeln!(tcp_out, "ERR HID_CONNECT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_connect\",\"code\":{}}}", rc);
+                    return (false, false);
+                }
+            }
+            pad.state_mut().buttons |= mask;
+            match pad.flush_state(now_ms()) {
+                Ok(()) => {
+                    let _ = writeln!(tcp_out, "OK HELD mask={:08x}", pad.state().buttons);
+                    let _ = write!(
+                        json_out,
+                        "{{\"ok\":true,\"action\":\"hold\",\"mask\":\"{:08x}\"}}",
+                        pad.state().buttons
+                    );
+                    (true, false)
+                }
+                Err(rc) => {
+                    let _ = writeln!(tcp_out, "ERR HID_INSERT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_insert\",\"code\":{}}}", rc);
+                    (false, false)
+                }
+            }
+        }
+        Command::Release { mask } => {
+            let res = match mask {
+                None => pad.reset_neutral(now_ms()),
+                Some(m) => {
+                    pad.state_mut().buttons &= !m;
+                    if pad.is_connected() {
+                        pad.flush_state(now_ms())
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            match res {
+                Ok(()) => {
+                    let _ = writeln!(tcp_out, "OK RELEASED mask={:08x}", pad.state().buttons);
+                    let _ = write!(
+                        json_out,
+                        "{{\"ok\":true,\"action\":\"release\",\"mask\":\"{:08x}\"}}",
+                        pad.state().buttons
+                    );
+                    (true, false)
+                }
+                Err(rc) => {
+                    let _ = writeln!(tcp_out, "ERR HID_INSERT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_insert\",\"code\":{}}}", rc);
+                    (false, false)
+                }
+            }
+        }
+        Command::Stick {
+            side,
+            x_milli,
+            y_milli,
+            duration_ms,
+        } => {
+            if !pad.is_connected() {
+                if let Err(rc) = pad.connect(None) {
+                    let _ = writeln!(tcp_out, "ERR HID_CONNECT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_connect\",\"code\":{}}}", rc);
+                    return (false, false);
+                }
+            }
+            let rx = stick_milli_to_u8(x_milli);
+            let ry = stick_milli_to_u8(y_milli);
+            match side {
+                StickSide::Left => {
+                    pad.state_mut().lx = rx;
+                    pad.state_mut().ly = ry;
+                }
+                StickSide::Right => {
+                    pad.state_mut().rx = rx;
+                    pad.state_mut().ry = ry;
+                }
+            }
+            if let Err(rc) = pad.flush_state(now_ms()) {
+                let _ = writeln!(tcp_out, "ERR HID_INSERT {}", rc);
+                let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_insert\",\"code\":{}}}", rc);
+                (false, false)
+            } else {
+                if duration_ms > 0 {
+                    sleep_interruptible(duration_ms);
+                    match side {
+                        StickSide::Left => {
+                            pad.state_mut().lx = STICK_CENTER;
+                            pad.state_mut().ly = STICK_CENTER;
+                        }
+                        StickSide::Right => {
+                            pad.state_mut().rx = STICK_CENTER;
+                            pad.state_mut().ry = STICK_CENTER;
+                        }
+                    }
+                    let _ = pad.flush_state(now_ms());
+                }
+                let side_name = match side {
+                    StickSide::Left => "left",
+                    StickSide::Right => "right",
+                };
+                let _ = writeln!(tcp_out, "OK STICK {} {} {}", side_name, rx, ry);
+                let _ = write!(
+                    json_out,
+                    "{{\"ok\":true,\"action\":\"stick\",\"stick\":\"{}\",\"raw_x\":{},\"raw_y\":{},\"duration_ms\":{}}}",
+                    side_name, rx, ry, duration_ms
+                );
+                (true, false)
+            }
+        }
+        Command::Trigger {
+            side,
+            value,
+            duration_ms,
+        } => {
+            if !pad.is_connected() {
+                if let Err(rc) = pad.connect(None) {
+                    let _ = writeln!(tcp_out, "ERR HID_CONNECT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_connect\",\"code\":{}}}", rc);
+                    return (false, false);
+                }
+            }
+            let bit = match side {
+                TriggerSide::L2 => buttons::L2,
+                TriggerSide::R2 => buttons::R2,
+            };
+            match side {
+                TriggerSide::L2 => pad.state_mut().l2 = value,
+                TriggerSide::R2 => pad.state_mut().r2 = value,
+            }
+            if value >= 128 {
+                pad.state_mut().buttons |= bit;
+            } else {
+                pad.state_mut().buttons &= !bit;
+            }
+            if let Err(rc) = pad.flush_state(now_ms()) {
+                let _ = writeln!(tcp_out, "ERR HID_INSERT {}", rc);
+                let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_insert\",\"code\":{}}}", rc);
+                (false, false)
+            } else {
+                if duration_ms > 0 {
+                    sleep_interruptible(duration_ms);
+                    match side {
+                        TriggerSide::L2 => pad.state_mut().l2 = 0,
+                        TriggerSide::R2 => pad.state_mut().r2 = 0,
+                    }
+                    pad.state_mut().buttons &= !bit;
+                    let _ = pad.flush_state(now_ms());
+                }
+                let side_name = match side {
+                    TriggerSide::L2 => "l2",
+                    TriggerSide::R2 => "r2",
+                };
+                let _ = writeln!(tcp_out, "OK TRIGGER {} {}", side_name, value);
+                let _ = write!(
+                    json_out,
+                    "{{\"ok\":true,\"action\":\"trigger\",\"trigger\":\"{}\",\"value\":{},\"duration_ms\":{}}}",
+                    side_name, value, duration_ms
+                );
+                (true, false)
+            }
+        }
+        Command::Touch { count, points } => {
+            if !pad.is_connected() {
+                if let Err(rc) = pad.connect(None) {
+                    let _ = writeln!(tcp_out, "ERR HID_CONNECT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_connect\",\"code\":{}}}", rc);
+                    return (false, false);
+                }
+            }
+            pad.state_mut().touch_count = count;
+            pad.state_mut().touches = points;
+            match pad.flush_state(now_ms()) {
+                Ok(()) => {
+                    let _ = writeln!(tcp_out, "OK TOUCH {}", count);
+                    let _ = write!(json_out, "{{\"ok\":true,\"action\":\"touch\",\"count\":{}}}", count);
+                    (true, false)
+                }
+                Err(rc) => {
+                    let _ = writeln!(tcp_out, "ERR HID_INSERT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_insert\",\"code\":{}}}", rc);
+                    (false, false)
+                }
+            }
+        }
+        Command::Motion {
+            gyro,
+            accel,
+            orientation,
+        } => {
+            if !pad.is_connected() {
+                if let Err(rc) = pad.connect(None) {
+                    let _ = writeln!(tcp_out, "ERR HID_CONNECT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_connect\",\"code\":{}}}", rc);
+                    return (false, false);
+                }
+            }
+            pad.state_mut().motion.gyro = gyro;
+            pad.state_mut().motion.accel = accel;
+            if let Some(q) = orientation {
+                pad.state_mut().motion.orientation = q;
+            }
+            match pad.flush_state(now_ms()) {
+                Ok(()) => {
+                    let _ = writeln!(tcp_out, "OK MOTION");
+                    let _ = write!(json_out, "{{\"ok\":true,\"action\":\"motion\"}}");
+                    (true, false)
+                }
+                Err(rc) => {
+                    let _ = writeln!(tcp_out, "ERR HID_INSERT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_insert\",\"code\":{}}}", rc);
+                    (false, false)
+                }
+            }
+        }
+        Command::State {
+            buttons: mask,
+            lx,
+            ly,
+            rx,
+            ry,
+            l2,
+            r2,
+        } => {
+            if !pad.is_connected() {
+                if let Err(rc) = pad.connect(None) {
+                    let _ = writeln!(tcp_out, "ERR HID_CONNECT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_connect\",\"code\":{}}}", rc);
+                    return (false, false);
+                }
+            }
+            let st = pad.state_mut();
+            st.buttons = mask;
+            st.lx = lx;
+            st.ly = ly;
+            st.rx = rx;
+            st.ry = ry;
+            st.l2 = l2;
+            st.r2 = r2;
+            match pad.flush_state(now_ms()) {
+                Ok(()) => {
+                    let _ = writeln!(tcp_out, "OK STATE");
+                    let _ = write!(json_out, "{{\"ok\":true,\"action\":\"state\"}}");
+                    (true, false)
+                }
+                Err(rc) => {
+                    let _ = writeln!(tcp_out, "ERR HID_INSERT {}", rc);
+                    let _ = write!(json_out, "{{\"ok\":false,\"error\":\"hid_insert\",\"code\":{}}}", rc);
+                    (false, false)
+                }
+            }
+        }
+        Command::Shutdown => {
+            pad.disconnect();
+            let _ = writeln!(tcp_out, "OK BYE");
+            let _ = write!(json_out, "{{\"ok\":true,\"action\":\"shutdown\"}}");
+            (true, true)
+        }
+        Command::Ping | Command::Auth(_) => (true, false),
+    }
+}
+
+/// Handle one HTTP/1.1 request over `cfd`. Returns `true` if `SHUTDOWN` was requested.
+fn handle_http_request(
+    cfd: c_int,
+    req: HttpRequestLine<'_>,
+    fw_str: &str,
+    auth: &mut AuthGuard,
+    pad: &mut VirtualPad,
+) -> bool {
+    let mut pin_buf = [0u8; 32];
+    let mut pin_len = 0usize;
+    let mut hdr_line = [0u8; 512];
+
+    // Drain HTTP headers until empty line; capture `X-PIN`.
+    for _ in 0..48 {
+        let Some(n) = read_line(cfd, &mut hdr_line, pad, Some(2000)) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if let Ok(line) = core::str::from_utf8(&hdr_line[..n]) {
+            if let Some(val) = parse_header_value(line, "X-PIN") {
+                let bytes = val.as_bytes();
+                let copy = bytes.len().min(pin_buf.len());
+                pin_buf[..copy].copy_from_slice(&bytes[..copy]);
+                pin_len = copy;
+            }
+        }
+    }
+
+    let route = match resolve_http_route(req) {
+        Ok(r) => r,
+        Err(HttpRouteError::NotFound) => {
+            send_http_response(cfd, "404 Not Found", "application/json", b"{\"ok\":false,\"error\":\"not_found\"}", true);
+            return false;
+        }
+        Err(HttpRouteError::MethodNotAllowed) => {
+            send_http_response(cfd, "405 Method Not Allowed", "application/json", b"{\"ok\":false,\"error\":\"method_not_allowed\"}", true);
+            return false;
+        }
+        Err(HttpRouteError::InvalidArgs) => {
+            send_http_response(cfd, "400 Bad Request", "application/json", b"{\"ok\":false,\"error\":\"invalid_args\"}", true);
+            return false;
+        }
+    };
+
+    match route {
+        HttpRoute::CorsPreflight => {
+            send_http_response(cfd, "204 No Content", "text/plain", b"", false);
+            false
+        }
+        HttpRoute::WebUi => {
+            send_http_response(
+                cfd,
+                "200 OK",
+                "text/html; charset=utf-8",
+                WEB_UI_HTML.as_bytes(),
+                req.method != HttpMethod::Head,
+            );
+            false
+        }
+        HttpRoute::Status => {
+            let mut body = StackBuf::<384>::new();
+            let _ = write!(
+                body,
+                "{{\"ok\":true,\"version\":\"{}\",\"firmware\":\"{}\",\"connected\":{},\"user_id\":\"{:08x}\",\"handle\":\"{:08x}\",\"insert_mode\":\"{}\"}}",
+                VERSION,
+                fw_str,
+                pad.is_connected(),
+                pad.user_id(),
+                pad.handle(),
+                pad.insert_mode().as_str(),
+            );
+            send_http_response(cfd, "200 OK", "application/json", body.as_str().as_bytes(), true);
+            false
+        }
+        HttpRoute::Command(cmd) => {
+            match auth.verify(&pin_buf[..pin_len], now_ms()) {
+                AuthOutcome::Accepted => {}
+                AuthOutcome::Rejected { remaining_tries } => {
+                    let mut body = StackBuf::<160>::new();
+                    let _ = write!(
+                        body,
+                        "{{\"ok\":false,\"error\":\"auth_failed\",\"remaining_tries\":{}}}",
+                        remaining_tries
+                    );
+                    send_http_response(cfd, "401 Unauthorized", "application/json", body.as_str().as_bytes(), true);
+                    return false;
+                }
+                AuthOutcome::Locked { remaining_ms } => {
+                    let mut body = StackBuf::<160>::new();
+                    let _ = write!(
+                        body,
+                        "{{\"ok\":false,\"error\":\"locked\",\"remaining_ms\":{}}}",
+                        remaining_ms
+                    );
+                    send_http_response(cfd, "429 Too Many Requests", "application/json", body.as_str().as_bytes(), true);
+                    return false;
+                }
+            }
+
+            let mut tcp_out = StackBuf::<384>::new();
+            let mut json_out = StackBuf::<512>::new();
+            let (ok, shutdown) = execute_pad_command(cmd, pad, &mut tcp_out, &mut json_out);
+            let status = if ok { "200 OK" } else { "500 Internal Server Error" };
+            send_http_response(cfd, status, "application/json", json_out.as_str().as_bytes(), true);
+            shutdown
+        }
+    }
+}
+
 /// Returns `true` if `SHUTDOWN` was requested.
 fn handle_client(
     cfd: c_int,
@@ -158,11 +659,13 @@ fn handle_client(
     pad: &mut VirtualPad,
 ) -> bool {
     let mut authed = false;
+    let mut first_line = true;
     let mut line_buf = [0u8; 512];
-    let mut resp = StackBuf::<384>::new();
+    let mut tcp_out = StackBuf::<384>::new();
+    let mut json_out = StackBuf::<512>::new();
 
-    while let Some(n) = read_line(cfd, &mut line_buf, pad) {
-        resp.clear();
+    while let Some(n) = read_line(cfd, &mut line_buf, pad, None) {
+        tcp_out.clear();
         let line = match core::str::from_utf8(&line_buf[..n]) {
             Ok(s) => s,
             Err(_) => {
@@ -172,6 +675,13 @@ fn handle_client(
                 continue;
             }
         };
+
+        if first_line {
+            first_line = false;
+            if let Some(http_req) = parse_http_request_line(line) {
+                return handle_http_request(cfd, http_req, fw_str, auth, pad);
+            }
+        }
 
         let cmd = match parse_command(line) {
             Ok(c) => c,
@@ -193,7 +703,7 @@ fn handle_client(
         match cmd {
             Command::Ping => {
                 let _ = writeln!(
-                    resp,
+                    tcp_out,
                     "OK {} {} connected={} user_id={:08x} handle={:08x}",
                     VERSION,
                     fw_str,
@@ -201,7 +711,7 @@ fn handle_client(
                     pad.user_id(),
                     pad.handle(),
                 );
-                if !send_line(cfd, resp.as_str()) {
+                if !send_line(cfd, tcp_out.as_str()) {
                     break;
                 }
                 continue;
@@ -210,18 +720,18 @@ fn handle_client(
                 match auth.verify(pin_str.as_bytes(), now_ms()) {
                     AuthOutcome::Accepted => {
                         authed = true;
-                        let _ = writeln!(resp, "OK AUTH");
+                        let _ = writeln!(tcp_out, "OK AUTH");
                     }
                     AuthOutcome::Rejected { remaining_tries } => {
                         authed = false;
-                        let _ = writeln!(resp, "ERR AUTH_FAILED {}", remaining_tries);
+                        let _ = writeln!(tcp_out, "ERR AUTH_FAILED {}", remaining_tries);
                     }
                     AuthOutcome::Locked { remaining_ms } => {
                         authed = false;
-                        let _ = writeln!(resp, "ERR LOCKED {}", remaining_ms);
+                        let _ = writeln!(tcp_out, "ERR LOCKED {}", remaining_ms);
                     }
                 }
-                if !send_line(cfd, resp.as_str()) {
+                if !send_line(cfd, tcp_out.as_str()) {
                     break;
                 }
                 continue;
@@ -236,290 +746,12 @@ fn handle_client(
             continue;
         }
 
-        match cmd {
-            Command::Probe => {
-                let (hid_ok, def_uid) = pad.probe();
-                let _ = writeln!(
-                    resp,
-                    "OK hid_open={} default_user={:08x} connected={} insert_mode={} handle={:08x}",
-                    u8::from(hid_ok),
-                    def_uid,
-                    u8::from(pad.is_connected()),
-                    pad.insert_mode().as_str(),
-                    pad.handle(),
-                );
-            }
-            Command::Connect { user_id } => match pad.connect(user_id) {
-                Ok(()) => {
-                    let _ = writeln!(
-                        resp,
-                        "OK CONNECTED user_id={:08x} handle={:08x} mode={}",
-                        pad.user_id(),
-                        pad.handle(),
-                        pad.insert_mode().as_str(),
-                    );
-                }
-                Err(rc) => {
-                    let _ = writeln!(resp, "ERR HID_CONNECT {}", rc);
-                }
-            },
-            Command::Disconnect => {
-                pad.disconnect();
-                let _ = writeln!(resp, "OK DISCONNECTED");
-            }
-            Command::Press { mask, hold_ms } => {
-                if !pad.is_connected() {
-                    if let Err(rc) = pad.connect(None) {
-                        let _ = writeln!(resp, "ERR HID_CONNECT {}", rc);
-                        if !send_line(cfd, resp.as_str()) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                let prev = pad.state().buttons;
-                pad.state_mut().buttons = prev | mask;
-                if let Err(rc) = pad.flush_state(now_ms()) {
-                    let _ = writeln!(resp, "ERR HID_INSERT {}", rc);
-                } else {
-                    sleep_interruptible(hold_ms);
-                    pad.state_mut().buttons = prev;
-                    let _ = pad.flush_state(now_ms());
-                    let _ = writeln!(resp, "OK PRESSED mask={:08x} hold_ms={}", mask, hold_ms);
-                }
-            }
-            Command::Hold { mask } => {
-                if !pad.is_connected() {
-                    if let Err(rc) = pad.connect(None) {
-                        let _ = writeln!(resp, "ERR HID_CONNECT {}", rc);
-                        if !send_line(cfd, resp.as_str()) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                pad.state_mut().buttons |= mask;
-                match pad.flush_state(now_ms()) {
-                    Ok(()) => {
-                        let _ = writeln!(resp, "OK HELD mask={:08x}", pad.state().buttons);
-                    }
-                    Err(rc) => {
-                        let _ = writeln!(resp, "ERR HID_INSERT {}", rc);
-                    }
-                }
-            }
-            Command::Release { mask } => {
-                let res = match mask {
-                    None => pad.reset_neutral(now_ms()),
-                    Some(m) => {
-                        pad.state_mut().buttons &= !m;
-                        if pad.is_connected() {
-                            pad.flush_state(now_ms())
-                        } else {
-                            Ok(())
-                        }
-                    }
-                };
-                match res {
-                    Ok(()) => {
-                        let _ = writeln!(resp, "OK RELEASED mask={:08x}", pad.state().buttons);
-                    }
-                    Err(rc) => {
-                        let _ = writeln!(resp, "ERR HID_INSERT {}", rc);
-                    }
-                }
-            }
-            Command::Stick {
-                side,
-                x_milli,
-                y_milli,
-                duration_ms,
-            } => {
-                if !pad.is_connected() {
-                    if let Err(rc) = pad.connect(None) {
-                        let _ = writeln!(resp, "ERR HID_CONNECT {}", rc);
-                        if !send_line(cfd, resp.as_str()) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                let rx = stick_milli_to_u8(x_milli);
-                let ry = stick_milli_to_u8(y_milli);
-                match side {
-                    StickSide::Left => {
-                        pad.state_mut().lx = rx;
-                        pad.state_mut().ly = ry;
-                    }
-                    StickSide::Right => {
-                        pad.state_mut().rx = rx;
-                        pad.state_mut().ry = ry;
-                    }
-                }
-                if let Err(rc) = pad.flush_state(now_ms()) {
-                    let _ = writeln!(resp, "ERR HID_INSERT {}", rc);
-                } else {
-                    if duration_ms > 0 {
-                        sleep_interruptible(duration_ms);
-                        match side {
-                            StickSide::Left => {
-                                pad.state_mut().lx = STICK_CENTER;
-                                pad.state_mut().ly = STICK_CENTER;
-                            }
-                            StickSide::Right => {
-                                pad.state_mut().rx = STICK_CENTER;
-                                pad.state_mut().ry = STICK_CENTER;
-                            }
-                        }
-                        let _ = pad.flush_state(now_ms());
-                    }
-                    let side_name = match side {
-                        StickSide::Left => "left",
-                        StickSide::Right => "right",
-                    };
-                    let _ = writeln!(resp, "OK STICK {} {} {}", side_name, rx, ry);
-                }
-            }
-            Command::Trigger {
-                side,
-                value,
-                duration_ms,
-            } => {
-                if !pad.is_connected() {
-                    if let Err(rc) = pad.connect(None) {
-                        let _ = writeln!(resp, "ERR HID_CONNECT {}", rc);
-                        if !send_line(cfd, resp.as_str()) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                let bit = match side {
-                    TriggerSide::L2 => buttons::L2,
-                    TriggerSide::R2 => buttons::R2,
-                };
-                match side {
-                    TriggerSide::L2 => pad.state_mut().l2 = value,
-                    TriggerSide::R2 => pad.state_mut().r2 = value,
-                }
-                if value >= 128 {
-                    pad.state_mut().buttons |= bit;
-                } else {
-                    pad.state_mut().buttons &= !bit;
-                }
-                if let Err(rc) = pad.flush_state(now_ms()) {
-                    let _ = writeln!(resp, "ERR HID_INSERT {}", rc);
-                } else {
-                    if duration_ms > 0 {
-                        sleep_interruptible(duration_ms);
-                        match side {
-                            TriggerSide::L2 => pad.state_mut().l2 = 0,
-                            TriggerSide::R2 => pad.state_mut().r2 = 0,
-                        }
-                        pad.state_mut().buttons &= !bit;
-                        let _ = pad.flush_state(now_ms());
-                    }
-                    let side_name = match side {
-                        TriggerSide::L2 => "l2",
-                        TriggerSide::R2 => "r2",
-                    };
-                    let _ = writeln!(resp, "OK TRIGGER {} {}", side_name, value);
-                }
-            }
-            Command::Touch { count, points } => {
-                if !pad.is_connected() {
-                    if let Err(rc) = pad.connect(None) {
-                        let _ = writeln!(resp, "ERR HID_CONNECT {}", rc);
-                        if !send_line(cfd, resp.as_str()) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                pad.state_mut().touch_count = count;
-                pad.state_mut().touches = points;
-                match pad.flush_state(now_ms()) {
-                    Ok(()) => {
-                        let _ = writeln!(resp, "OK TOUCH {}", count);
-                    }
-                    Err(rc) => {
-                        let _ = writeln!(resp, "ERR HID_INSERT {}", rc);
-                    }
-                }
-            }
-            Command::Motion {
-                gyro,
-                accel,
-                orientation,
-            } => {
-                if !pad.is_connected() {
-                    if let Err(rc) = pad.connect(None) {
-                        let _ = writeln!(resp, "ERR HID_CONNECT {}", rc);
-                        if !send_line(cfd, resp.as_str()) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                pad.state_mut().motion.gyro = gyro;
-                pad.state_mut().motion.accel = accel;
-                if let Some(q) = orientation {
-                    pad.state_mut().motion.orientation = q;
-                }
-                match pad.flush_state(now_ms()) {
-                    Ok(()) => {
-                        let _ = writeln!(resp, "OK MOTION");
-                    }
-                    Err(rc) => {
-                        let _ = writeln!(resp, "ERR HID_INSERT {}", rc);
-                    }
-                }
-            }
-            Command::State {
-                buttons: mask,
-                lx,
-                ly,
-                rx,
-                ry,
-                l2,
-                r2,
-            } => {
-                if !pad.is_connected() {
-                    if let Err(rc) = pad.connect(None) {
-                        let _ = writeln!(resp, "ERR HID_CONNECT {}", rc);
-                        if !send_line(cfd, resp.as_str()) {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                let st = pad.state_mut();
-                st.buttons = mask;
-                st.lx = lx;
-                st.ly = ly;
-                st.rx = rx;
-                st.ry = ry;
-                st.l2 = l2;
-                st.r2 = r2;
-                match pad.flush_state(now_ms()) {
-                    Ok(()) => {
-                        let _ = writeln!(resp, "OK STATE");
-                    }
-                    Err(rc) => {
-                        let _ = writeln!(resp, "ERR HID_INSERT {}", rc);
-                    }
-                }
-            }
-            Command::Shutdown => {
-                pad.disconnect();
-                let _ = send_line(cfd, "OK BYE\n");
-                return true;
-            }
-            Command::Ping | Command::Auth(_) => {}
-        }
-
-        if !send_line(cfd, resp.as_str()) {
+        let (_, shutdown) = execute_pad_command(cmd, pad, &mut tcp_out, &mut json_out);
+        if !send_line(cfd, tcp_out.as_str()) {
             break;
+        }
+        if shutdown {
+            return true;
         }
     }
 
@@ -557,7 +789,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char, _envp: *const *c
         let mut toast = StackBuf::<192>::new();
         let _ = write!(
             toast,
-            "ps5-inputd v{}\nPorta: {} | PIN: {}",
+            "ps5-inputd v{}\nHTTP/TCP :{} | PIN: {}",
             VERSION, port, pin_str
         );
         let _ = ps5_platform::notify(toast.as_str());

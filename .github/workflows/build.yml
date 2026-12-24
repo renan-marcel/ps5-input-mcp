@@ -1,4 +1,4 @@
-# Testa e compila ps5-inputd.elf (PS5 Rust no_std) e ps5-input-mcp (Linux + Windows).
+# Testa e compila ps5-inputd.elf (PS5 Rust no_std) e o pacote Python MCP (.whl, Streamable HTTP + stdio).
 # Uma tag vX.Y.Z também publica uma release com SHA256SUMS.
 name: Build
 
@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  build-payload-and-linux:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -29,8 +29,9 @@ jobs:
         run: |
           ws_ver="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
           payload_ver="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' payload/Cargo.toml | head -n1)"
-          if [ -z "$ws_ver" ] || [ "$ws_ver" != "$payload_ver" ]; then
-            echo "::error::Cargo.toml está na versão '$ws_ver', mas payload/Cargo.toml está na '$payload_ver'."
+          mcp_ver="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' mcp/pyproject.toml | head -n1)"
+          if [ -z "$ws_ver" ] || [ "$ws_ver" != "$payload_ver" ] || [ "$ws_ver" != "$mcp_ver" ]; then
+            echo "::error::Versões divergentes: Cargo.toml='$ws_ver', payload/Cargo.toml='$payload_ver', mcp/pyproject.toml='$mcp_ver'."
             exit 1
           fi
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$ws_ver" ]; then
@@ -46,75 +47,43 @@ jobs:
           git -C "$RUNNER_TEMP/PS5_PayloadSDK" fetch -q --depth 1 https://github.com/renan-marcel/PS5_PayloadSDK.git "$ref"
           git -C "$RUNNER_TEMP/PS5_PayloadSDK" archive --format=tar -o "$PWD/.cache/sdk.tar" "$ref"
 
-      - name: Testar e compilar payload + MCP (Linux)
+      - name: Testar e compilar payload Rust + wheel Python MCP
         run: docker build --progress=plain --target out --output type=local,dest=out -f docker/Dockerfile .
 
+      - name: Gerar SHA-256
+        working-directory: out
+        run: |
+          mv dist/*.whl .
+          sha256sum ps5-inputd.elf ./*.whl | sed 's| \./| |' | tee SHA256SUMS
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ps5-input-linux-and-payload
+          name: ps5-input-mcp
           path: |
             out/ps5-inputd.elf
-            out/ps5-input-mcp-linux-x86_64
-          if-no-files-found: error
-
-  build-windows:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Test, clippy e build Windows
-        run: |
-          cargo test --workspace
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo build --release -p ps5-input-mcp
-          New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item target\release\ps5-input-mcp.exe out\ps5-input-mcp-windows-x86_64.exe
-          .\out\ps5-input-mcp-windows-x86_64.exe --version
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ps5-input-windows
-          path: out/ps5-input-mcp-windows-x86_64.exe
+            out/*.whl
+            out/SHA256SUMS
           if-no-files-found: error
 
   release:
     if: github.ref_type == 'tag'
-    needs: [build-payload-and-linux, build-windows]
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
       actions: read
     steps:
-      - name: Baixar artefatos e gerar SHA-256
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          mkdir -p dist
-          gh run download "$GITHUB_RUN_ID" --name ps5-input-linux-and-payload --dir dist
-          gh run download "$GITHUB_RUN_ID" --name ps5-input-windows --dir dist
-          cd dist
-          sha256sum ps5-inputd.elf ps5-input-mcp-linux-x86_64 ps5-input-mcp-windows-x86_64.exe | tee SHA256SUMS
-
       - name: Publicar a release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          gh run download "$GITHUB_RUN_ID" --name ps5-input-mcp --dir out
           gh release create "$GITHUB_REF_NAME" \
-            dist/ps5-inputd.elf \
-            dist/ps5-input-mcp-linux-x86_64 \
-            dist/ps5-input-mcp-windows-x86_64.exe \
-            dist/SHA256SUMS \
+            out/ps5-inputd.elf \
+            out/*.whl \
+            out/SHA256SUMS \
             --verify-tag \
             --title "ps5-input-mcp $GITHUB_REF_NAME" \
             --generate-notes

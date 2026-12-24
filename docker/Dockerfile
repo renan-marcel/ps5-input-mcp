@@ -5,7 +5,8 @@ RUN rustup target add x86_64-unknown-freebsd && \
     rustup component add clippy && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-        ca-certificates clang-19 llvm-19 lld-19 make unzip wget && \
+        ca-certificates clang-19 llvm-19 lld-19 make unzip wget \
+        python3 python3-venv python3-pip && \
     rm -rf /var/lib/apt/lists/*
 
 ENV PATH="/opt/sdk/bin:/usr/lib/llvm-19/bin:${PATH}"
@@ -25,21 +26,20 @@ RUN set -eu; \
 
 COPY Cargo.toml ./
 COPY crates/ ./crates/
-COPY mcp/ ./mcp/
 COPY payload/ ./payload/
+COPY mcp/ ./mcp/
 
 # Attach the pinned Rust SDK crates from PS5_PayloadSDK
 RUN mkdir -p /src/payload/sdk && \
     cp -R /tree/rust/ps5-platform /tree/rust/ps5-sys /src/payload/sdk/
 
-# 1. Host tests, clippy, and native Linux MCP binary
+# 1. Shared Rust protocol tests & clippy
 RUN cargo test --workspace && \
-    cargo clippy --workspace --all-targets -- -D warnings && \
-    cargo build --release -p ps5-input-mcp
+    cargo clippy --workspace --all-targets -- -D warnings
 
 # 2. Cross-compile no_std Rust payload + C shim and link ps5-inputd.elf with prospero-clang
 RUN set -eu; \
-    mkdir -p /out; \
+    mkdir -p /out/dist; \
     prospero-clang -std=gnu11 -Wall -Wextra -Werror -O2 \
         -c /src/payload/c_shim/sys_shim.c -o /tmp/sys_shim.o; \
     RUSTFLAGS="-D warnings -C relocation-model=pic -C force-unwind-tables=yes" \
@@ -50,9 +50,16 @@ RUN set -eu; \
         /tmp/sys_shim.o \
         -lps5platform -lkernel_sys \
         -o /out/ps5-inputd.elf; \
-    llvm-readelf -l /out/ps5-inputd.elf | grep LOAD; \
-    cp /src/target/release/ps5-input-mcp /out/ps5-input-mcp-linux-x86_64
+    llvm-readelf -l /out/ps5-inputd.elf | grep LOAD
+
+# 3. Test and build Python MCP wheel (Streamable HTTP + stdio)
+RUN set -eu; \
+    python3 -m venv /opt/venv; \
+    /opt/venv/bin/pip install --no-cache-dir --upgrade pip build; \
+    /opt/venv/bin/pip install --no-cache-dir -e "/src/mcp[dev]"; \
+    /opt/venv/bin/pytest -v /src/mcp/tests; \
+    /opt/venv/bin/python -m build --wheel --outdir /out/dist /src/mcp
 
 FROM scratch AS out
 COPY --from=builder /out/ps5-inputd.elf /ps5-inputd.elf
-COPY --from=builder /out/ps5-input-mcp-linux-x86_64 /ps5-input-mcp-linux-x86_64
+COPY --from=builder /out/dist /dist

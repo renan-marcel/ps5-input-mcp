@@ -7,3 +7,9 @@
 *.o
 *.a
 Cargo.lock
+mcp/.venv
+mcp/dist
+mcp/build
+mcp/src/*.egg-info
+**/__pycache__
+.pytest_cache

@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>ps5-inputd — Controle Virtual DualSense</title>
+<style>
+:root{--bg:#070b14;--card:#0f172a;--line:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--blue:#0070d1;--cyan:#00d4ff;--ok:#22c55e;--err:#ef4444}
+*{box-sizing:border-box;user-select:none;-webkit-user-select:none}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,-apple-system,sans-serif;padding:12px}
+.wrap{max-width:860px;margin:0 auto;display:grid;gap:12px}
+.bar,.pad{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
+.title{font-weight:700;font-size:16px}.sub{color:var(--muted);font-size:12px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input{background:#020617;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 10px;width:110px;font-family:monospace;font-size:14px}
+button{background:#1e293b;color:var(--text);border:1px solid #334155;border-radius:10px;padding:9px 13px;font-weight:600;cursor:pointer;touch-action:manipulation}
+button:active,button.on{background:var(--blue);border-color:var(--cyan)}
+button.primary{background:var(--blue);border-color:var(--cyan)}
+button.danger{background:#7f1d1d;border-color:#ef4444}
+.grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;align-items:center}
+@media(max-width:720px){.grid{grid-template-columns:1fr}}
+.cluster{display:grid;gap:8px;justify-items:center}
+.dpad,.face{display:grid;grid-template-columns:repeat(3,54px);grid-template-rows:repeat(3,48px);gap:6px}
+.dpad button,.face button{padding:0;font-size:15px}
+.sp{visibility:hidden}
+.touch{width:100%;height:110px;background:#020617;border:1px dashed #334155;border-radius:12px;position:relative;touch-action:none;display:grid;place-items:center;color:var(--muted);font-size:12px}
+.stick-wrap{display:flex;gap:16px;justify-content:center;flex-wrap:wrap}
+.stick{width:112px;height:112px;border-radius:50%;background:#020617;border:2px solid #334155;position:relative;touch-action:none}
+.knob{width:38px;height:38px;border-radius:50%;background:var(--blue);border:2px solid var(--cyan);position:absolute;left:35px;top:35px;pointer-events:none}
+.status{font-family:monospace;font-size:12px;color:var(--cyan);min-height:18px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--muted);margin-right:6px}
+.dot.ok{background:var(--ok)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <div>
+      <div class="title"><span class="dot" id="dot"></span>ps5-inputd · DualSense Virtual</div>
+      <div class="sub" id="info">Carregando status...</div>
+    </div>
+    <div class="row">
+      <input id="pin" type="password" inputmode="numeric" maxlength="6" placeholder="PIN 6 dig">
+      <button class="primary" onclick="api('connect')">Conectar</button>
+      <button onclick="api('release')">Neutro</button>
+      <button class="danger" onclick="api('disconnect')">Desconectar</button>
+    </div>
+  </div>
+
+  <div class="pad">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <div class="row">
+        <button data-b="L2">L2</button><button data-b="L1">L1</button>
+      </div>
+      <div class="row">
+        <button data-b="CREATE">CREATE</button>
+        <button data-b="PS" class="primary">PS</button>
+        <button data-b="OPTIONS">OPTIONS</button>
+      </div>
+      <div class="row">
+        <button data-b="R1">R1</button><button data-b="R2">R2</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="cluster">
+        <div class="dpad">
+          <span class="sp"></span><button data-b="UP">▲</button><span class="sp"></span>
+          <button data-b="LEFT">◀</button><span class="sp"></span><button data-b="RIGHT">▶</button>
+          <span class="sp"></span><button data-b="DOWN">▼</button><span class="sp"></span>
+        </div>
+      </div>
+
+      <div class="cluster" style="width:100%">
+        <div class="touch" id="touchpad">TOUCHPAD (clique ou arraste)</div>
+        <div class="row">
+          <button data-b="TOUCHPAD">Click Touchpad</button>
+          <button data-b="L3">L3</button>
+          <button data-b="R3">R3</button>
+        </div>
+      </div>
+
+      <div class="cluster">
+        <div class="face">
+          <span class="sp"></span><button data-b="TRIANGLE">△</button><span class="sp"></span>
+          <button data-b="SQUARE">□</button><span class="sp"></span><button data-b="CIRCLE">○</button>
+          <span class="sp"></span><button data-b="CROSS">✕</button><span class="sp"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="stick-wrap" style="margin-top:14px">
+      <div class="cluster">
+        <div class="stick" data-side="left"><div class="knob"></div></div>
+        <span class="sub">Analógico Esquerdo</span>
+      </div>
+      <div class="cluster">
+        <div class="stick" data-side="right"><div class="knob"></div></div>
+        <span class="sub">Analógico Direito</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="bar"><div class="status" id="log">Pronto.</div></div>
+</div>
+<script>
+const pinEl=document.getElementById('pin'),logEl=document.getElementById('log'),infoEl=document.getElementById('info'),dotEl=document.getElementById('dot');
+pinEl.value=sessionStorage.getItem('ps5_input_pin')||'';
+pinEl.addEventListener('input',()=>sessionStorage.setItem('ps5_input_pin',pinEl.value));
+
+async function api(ep,qs=''){
+  const p=pinEl.value.trim();
+  const r=await fetch('/api/'+ep+(qs?'?'+qs:''),{method:'POST',headers:p?{'X-PIN':p}:{}});
+  const j=await r.json().catch(()=>({ok:false,status:r.status}));
+  logEl.textContent=ep+': '+JSON.stringify(j);
+  refresh();
+  return j;
+}
+async function refresh(){
+  try{
+    const r=await fetch('/api/status');const j=await r.json();
+    dotEl.className='dot'+(j.connected?' ok':'');
+    infoEl.textContent=`v${j.version} · ${j.firmware} · ${j.connected?'Conectado (0x'+j.handle+')':'Desconectado'} · modo=${j.insert_mode}`;
+  }catch(e){infoEl.textContent='Offline';}
+}
+document.querySelectorAll('button[data-b]').forEach(btn=>{
+  const b=btn.dataset.b;
+  const down=(e)=>{e.preventDefault();btn.classList.add('on');api('hold','button='+encodeURIComponent(b));};
+  const up=(e)=>{e.preventDefault();btn.classList.remove('on');api('release','button='+encodeURIComponent(b));};
+  btn.addEventListener('pointerdown',down);
+  btn.addEventListener('pointerup',up);
+  btn.addEventListener('pointercancel',up);
+  btn.addEventListener('pointerleave',()=>{if(btn.classList.contains('on')){btn.classList.remove('on');api('release','button='+encodeURIComponent(b));}});
+});
+document.querySelectorAll('.stick').forEach(el=>{
+  const side=el.dataset.side,knob=el.querySelector('.knob');
+  let active=false,last=0;
+  function move(e){
+    const rc=el.getBoundingClientRect();
+    let dx=(e.clientX-(rc.left+rc.width/2))/(rc.width/2);
+    let dy=(e.clientY-(rc.top+rc.height/2))/(rc.height/2);
+    const mag=Math.hypot(dx,dy);if(mag>1){dx/=mag;dy/=mag;}
+    knob.style.left=(35+dx*35)+'px';knob.style.top=(35+dy*35)+'px';
+    const now=Date.now();
+    if(now-last>45){last=now;api('stick',`stick=${side}&x=${Math.round(dx*1000)}&y=${Math.round(dy*1000)}`);}
+  }
+  el.addEventListener('pointerdown',e=>{active=true;el.setPointerCapture(e.pointerId);move(e);});
+  el.addEventListener('pointermove',e=>{if(active)move(e);});
+  const end=()=>{if(!active)return;active=false;knob.style.left='35px';knob.style.top='35px';api('stick',`stick=${side}&x=0&y=0`);};
+  el.addEventListener('pointerup',end);el.addEventListener('pointercancel',end);
+});
+const tp=document.getElementById('touchpad');
+let tpDown=false,tpLast=0;
+function sendTp(e){
+  const rc=tp.getBoundingClientRect();
+  const x=Math.max(0,Math.min(1919,Math.round(((e.clientX-rc.left)/rc.width)*1919)));
+  const y=Math.max(0,Math.min(1079,Math.round(((e.clientY-rc.top)/rc.height)*1079)));
+  const now=Date.now();if(now-tpLast>40){tpLast=now;api('touch',`count=1&id1=1&x1=${x}&y1=${y}`);}
+}
+tp.addEventListener('pointerdown',e=>{tpDown=true;tp.setPointerCapture(e.pointerId);sendTp(e);});
+tp.addEventListener('pointermove',e=>{if(tpDown)sendTp(e);});
+const tpEnd=()=>{if(!tpDown)return;tpDown=false;api('touch','count=0');};
+tp.addEventListener('pointerup',tpEnd);tp.addEventListener('pointercancel',tpEnd);
+refresh();setInterval(refresh,4000);
+</script>
+</body>
+</html>

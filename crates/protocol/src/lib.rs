@@ -1,9 +1,10 @@
 //! Shared `#![no_std]` protocol, DualSense HID state block builder, PIN auth guard,
-//! and ASCII command parser used by both `ps5-inputd` (PS5 payload) and `ps5-input-mcp` (host).
+//! ASCII command parser, and HTTP request/route parser used by `ps5-inputd` (PS5 payload).
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub mod auth;
 pub mod command;
+pub mod http;
 pub mod pad;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

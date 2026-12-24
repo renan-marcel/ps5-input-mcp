@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ps5-input-mcp"
+version = "0.2.0"   # igual a Cargo.toml e payload/Cargo.toml; o GitHub confere
+description = "Servidor MCP (Streamable HTTP + stdio) para controlar um DualSense virtual no PS5 via ps5-inputd (Rust / PS5_PayloadSDK)"
+readme = "README.md"
+license = "GPL-3.0-only"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.4,<3",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.urls]
+Repository = "https://github.com/renan-marcel/ps5-input-mcp"
+
+[project.scripts]
+ps5-input-mcp = "ps5_input_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
